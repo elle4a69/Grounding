@@ -19,10 +19,10 @@ interface ChatViewProps {
 }
 
 const CHAT_MODELS: Array<{ id: ChatModelId; label: string; role: string }> = [
-  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen', role: 'General tasks (Default)' },
-  { id: 'gemini-4-neon', label: 'gemini-4-neon', role: 'Complex interactive tasks (Paid)' },
-  { id: 'gemini-4-carbon', label: 'gemini-4-carbon', role: 'Deep reasoning tasks (Paid)' },
-  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite', role: 'Fast low-latency tasks' },
+  { id: 'gemini-4-neon', label: 'gemini-4-neon', role: 'Onboard Manager (Non-Coding · Default)' },
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen', role: 'Repair Sub-Agent / Balanced' },
+  { id: 'gemini-4-carbon', label: 'gemini-4-carbon', role: 'Deep Oversight Reasoning' },
+  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite', role: 'Fast Low-Latency' },
 ];
 
 const SESSION_ID = 'grounding-lab-primary';
@@ -33,7 +33,7 @@ function isSafeExternalUrl(url: string): boolean {
 
 export function ChatView({ activeRun, buildSnapshot, onExecuteFixAction }: ChatViewProps) {
   const { user, getAuthHeaders } = useAuth();
-  const [model, setModel] = useState<ChatModelId>('gemini-4-hydrogen');
+  const [model, setModel] = useState<ChatModelId>('gemini-4-neon');
   const [rolePresetId, setRolePresetId] = useState(CHAT_ROLE_PRESETS[0].id);
   const [systemInstruction, setSystemInstruction] = useState(CHAT_ROLE_PRESETS[0].instruction);
   const [enableGoogleSearch, setEnableGoogleSearch] = useState(true);
@@ -168,10 +168,10 @@ export function ChatView({ activeRun, buildSnapshot, onExecuteFixAction }: ChatV
       <aside className="p-4 space-y-4 overflow-y-auto bg-slate-50/50 dark:bg-slate-900/30">
         <div>
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            20/20 Onboard Agent Chat
+            20/20 Onboard Manager Chat
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Full visibility into live runs, benchmarks, orchestration sessions, README, MCP docs, prompts, and live Google Search.
+            Non-coding oversight with full visibility into live runs, benchmarks, Auto-Heal dispatches, README, MCP docs, prompts, and live Google Search.
           </p>
         </div>
 

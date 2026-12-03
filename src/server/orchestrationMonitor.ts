@@ -5,7 +5,10 @@ import {
   VALID_SEARCH_MODELS,
 } from '../lib/defaults.ts';
 import type {
+  ActiveRepairSubAgentView,
   BenchmarkRunRecord,
+  ChatModelId,
+  OrchestrationAutoHealRecord,
   OrchestrationEventItem,
   OrchestrationKind,
   OrchestrationPatchRecord,
@@ -23,6 +26,56 @@ export class OrchestrationAbortedError extends Error {
   }
 }
 
+export interface AutoHealTriggerInput {
+  stage: string;
+  issueCode:
+    | 'stage1_zero_sources'
+    | 'stage1_runtime_error'
+    | 'blocked_domain_leak'
+    | 'stage2_runtime_error'
+    | 'stage2_empty_extraction'
+    | 'benchmark_case_low_score'
+    | 'benchmark_case_error';
+  issueSummary: string;
+  errorDetail?: string;
+  telemetry?: Record<string, unknown>;
+}
+
+export type AutoHealPlannerFn = (ctx: {
+  kind: OrchestrationKind;
+  title: string;
+  stage: string;
+  issueCode: AutoHealTriggerInput['issueCode'];
+  issueSummary: string;
+  errorDetail?: string;
+  currentConfig: Partial<SearchRunConfig>;
+  telemetry?: Record<string, unknown>;
+  previousPatchKeys?: string[];
+  managerModel?: ChatModelId;
+  repairModel?: ChatModelId;
+  subAgentId?: string;
+  onProgress?: (
+    phase: 'briefing' | 'dispatched' | 'verifying',
+    info: { workOrder?: string; subAgentReport?: string }
+  ) => void;
+}) => Promise<{
+  managerModel: ChatModelId;
+  repairModel: ChatModelId;
+  subAgentId: string;
+  managerWorkOrder: string;
+  subAgentReport: string;
+  managerSignOff: string;
+  diagnosis: string;
+  configPatch: Partial<SearchRunConfig>;
+  source: 'manager_subagent' | 'deterministic_guard';
+}>;
+
+let registeredAutoHealPlanner: AutoHealPlannerFn | null = null;
+
+export function registerAutoHealPlanner(fn: AutoHealPlannerFn) {
+  registeredAutoHealPlanner = fn;
+}
+
 interface InternalOrchestrationSession {
   id: string;
   kind: OrchestrationKind;
@@ -34,6 +87,13 @@ interface InternalOrchestrationSession {
   currentStage: string;
   pauseCheckpointStage: string | null;
   progressPercent: number;
+  autoHealEnabled: boolean;
+  maxAutoHealAttempts: number;
+  autoHealAttempts: number;
+  managerModel: ChatModelId;
+  repairSubAgentModel: ChatModelId;
+  activeSubAgent: ActiveRepairSubAgentView | null;
+  autoHealHistory: OrchestrationAutoHealRecord[];
   stages: OrchestrationStageRecord[];
   events: OrchestrationEventItem[];
   appliedPatches: OrchestrationPatchRecord[];
@@ -152,6 +212,13 @@ function serializeSession(
     currentStage: s.currentStage,
     pauseCheckpointStage: s.pauseCheckpointStage,
     progressPercent: s.progressPercent,
+    autoHealEnabled: s.autoHealEnabled,
+    maxAutoHealAttempts: s.maxAutoHealAttempts,
+    autoHealAttempts: s.autoHealAttempts,
+    managerModel: s.managerModel,
+    repairSubAgentModel: s.repairSubAgentModel,
+    activeSubAgent: s.activeSubAgent ? { ...s.activeSubAgent } : null,
+    autoHealHistory: s.autoHealHistory.slice(-10),
     stages: s.stages.map((st) => ({ ...st })),
     events: s.events.slice(-60),
     appliedPatches: s.appliedPatches.slice(-20),
@@ -177,9 +244,27 @@ export function createOrchestrationSession(params: {
   initialConfig: Partial<SearchRunConfig>;
   stages: string[];
   totalCases?: number;
+  autoHealEnabled?: boolean;
+  maxAutoHealAttempts?: number;
+  managerModel?: ChatModelId;
+  repairSubAgentModel?: ChatModelId;
 }): OrchestrationSessionView {
   const id = `orch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const nowIso = new Date().toISOString();
+  const autoHealEnabled = params.autoHealEnabled !== false;
+  const maxAutoHealAttempts = Math.min(
+    3,
+    Math.max(1, Math.round(params.maxAutoHealAttempts ?? 2))
+  );
+  const managerModel: ChatModelId =
+    params.managerModel && VALID_ANALYSIS_MODELS.includes(params.managerModel)
+      ? params.managerModel
+      : 'gemini-4-neon';
+  const repairSubAgentModel: ChatModelId =
+    params.repairSubAgentModel && VALID_ANALYSIS_MODELS.includes(params.repairSubAgentModel)
+      ? params.repairSubAgentModel
+      : 'gemini-4-hydrogen';
+
   const session: InternalOrchestrationSession = {
     id,
     kind: params.kind,
@@ -191,6 +276,13 @@ export function createOrchestrationSession(params: {
     currentStage: params.stages[0] || 'Initializing',
     pauseCheckpointStage: null,
     progressPercent: 5,
+    autoHealEnabled,
+    maxAutoHealAttempts,
+    autoHealAttempts: 0,
+    managerModel,
+    repairSubAgentModel,
+    activeSubAgent: null,
+    autoHealHistory: [],
     stages: params.stages.map((stage, idx) => ({
       stage,
       status: idx === 0 ? 'running' : 'pending',
@@ -201,7 +293,11 @@ export function createOrchestrationSession(params: {
         timestamp: nowIso,
         level: 'info',
         stage: params.stages[0] || 'Initializing',
-        message: `Started ${params.kind.replace('_', ' ')} orchestration: ${params.title}`,
+        message: `Started ${params.kind.replace('_', ' ')} orchestration: ${params.title}${
+          autoHealEnabled
+            ? ` (Auto-Heal ON · Manager: ${managerModel} -> Sub-Agent: ${repairSubAgentModel})`
+            : ''
+        }`,
       },
     ],
     appliedPatches: [],
@@ -441,6 +537,329 @@ export function resumeOrchestrationSession(sessionId: string): OrchestrationSess
   }
 
   return serializeSession(s, false);
+}
+
+export function setOrchestrationAutoHeal(
+  sessionId: string,
+  enabled: boolean,
+  options?: {
+    maxAttempts?: number;
+    managerModel?: ChatModelId;
+    repairSubAgentModel?: ChatModelId;
+  }
+): OrchestrationSessionView | null {
+  const s = sessions.get(sessionId);
+  if (!s) return null;
+  s.autoHealEnabled = Boolean(enabled);
+  if (typeof options?.maxAttempts === 'number' && Number.isFinite(options.maxAttempts)) {
+    s.maxAutoHealAttempts = Math.min(3, Math.max(1, Math.round(options.maxAttempts)));
+  }
+  if (options?.managerModel && VALID_ANALYSIS_MODELS.includes(options.managerModel)) {
+    s.managerModel = options.managerModel;
+  }
+  if (options?.repairSubAgentModel && VALID_ANALYSIS_MODELS.includes(options.repairSubAgentModel)) {
+    s.repairSubAgentModel = options.repairSubAgentModel;
+  }
+  s.updatedAt = new Date().toISOString();
+  recordOrchestrationEvent(sessionId, {
+    level: 'heal',
+    stage: s.currentStage,
+    message: s.autoHealEnabled
+      ? `Auto-Heal enabled (Manager: ${s.managerModel} -> Sub-Agent: ${s.repairSubAgentModel} · budget ${s.autoHealAttempts}/${s.maxAutoHealAttempts}).`
+      : 'Auto-Heal disabled for this session.',
+  });
+  return serializeSession(s, false);
+}
+
+/**
+ * Autonomous Manager -> Repair Sub-Agent Self-Healing cycle when an issue arises mid-orchestration:
+ * 1. Onboard Manager (gemini-4-neon, non-coding) pauses the system cleanly (`status = 'auto_healing'`).
+ * 2. Onboard Manager drafts a Repair Work Order and dispatches a Repair Sub-Agent (gemini-4-hydrogen).
+ * 3. Repair Sub-Agent computes the minimal allowlisted runtime configPatch and reports back.
+ * 4. Onboard Manager verifies/applies the patch, signs off, clears activeSubAgent, and Resumes (Go).
+ */
+export async function triggerAutonomousAutoHeal(
+  sessionId: string | undefined,
+  issue: AutoHealTriggerInput
+): Promise<{
+  healed: boolean;
+  patchedConfig: Partial<SearchRunConfig> | null;
+  record?: OrchestrationAutoHealRecord;
+}> {
+  if (!sessionId) return { healed: false, patchedConfig: null };
+  const s = sessions.get(sessionId);
+  if (!s) return { healed: false, patchedConfig: null };
+
+  if (s.status === 'aborted') {
+    throw new OrchestrationAbortedError();
+  }
+  if (!s.autoHealEnabled) {
+    return { healed: false, patchedConfig: null };
+  }
+
+  const startedAt = Date.now();
+  const subAgentId = `repair_sub_${s.autoHealAttempts + 1}_${crypto.randomBytes(2).toString('hex')}`;
+
+  if (s.autoHealAttempts >= s.maxAutoHealAttempts) {
+    const exhaustedRecord: OrchestrationAutoHealRecord = {
+      id: `heal_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      attempt: s.autoHealAttempts,
+      timestamp: new Date().toISOString(),
+      stage: issue.stage,
+      issueCode: issue.issueCode,
+      issueSummary: issue.issueSummary,
+      managerModel: s.managerModel,
+      repairModel: s.repairSubAgentModel,
+      subAgentId,
+      managerWorkOrder: 'Auto-Heal intervention budget exhausted.',
+      subAgentReport: 'No sub-agent dispatched.',
+      managerSignOff: 'Continuing orchestration without further automatic retries.',
+      diagnosis: `Auto-Heal budget reached (${s.autoHealAttempts}/${s.maxAutoHealAttempts}). Continuing without further automatic retries.`,
+      source: 'deterministic_guard',
+      patchKeys: [],
+      configPatch: {},
+      outcome: 'budget_exhausted',
+      durationMs: 0,
+    };
+    s.autoHealHistory.push(exhaustedRecord);
+    recordOrchestrationEvent(sessionId, {
+      level: 'warn',
+      stage: issue.stage,
+      message: exhaustedRecord.diagnosis,
+    });
+    return { healed: false, patchedConfig: null, record: exhaustedRecord };
+  }
+
+  // STEP 1: MANAGER PAUSES THE SYSTEM CLEANLY
+  const attemptNum = s.autoHealAttempts + 1;
+  s.autoHealAttempts = attemptNum;
+  s.status = 'auto_healing';
+  s.pauseCheckpointStage = issue.stage;
+  s.currentStage = issue.stage;
+  s.activeSubAgent = {
+    id: subAgentId,
+    managerModel: s.managerModel,
+    repairModel: s.repairSubAgentModel,
+    stage: issue.stage,
+    workOrder: `Manager (${s.managerModel}) diagnosing incident and preparing Repair Work Order...`,
+    status: 'briefing',
+    startedAt: new Date().toISOString(),
+  };
+  s.updatedAt = new Date().toISOString();
+  updateOrchestrationStage(
+    sessionId,
+    issue.stage,
+    'paused',
+    `Auto-Heal #${attemptNum}: Manager (${s.managerModel}) paused pipeline`
+  );
+  recordOrchestrationEvent(sessionId, {
+    level: 'heal',
+    stage: issue.stage,
+    message: `Manager (${s.managerModel}) detected issue in "${issue.stage}" and paused orchestration: ${issue.issueSummary}`,
+    detail: issue.errorDetail ? issue.errorDetail.slice(0, 260) : undefined,
+  });
+
+  // STEP 2: MANAGER ISSUES WORK ORDER & DISPATCHES REPAIR SUB-AGENT (gemini-4-hydrogen)
+  let proposal: {
+    managerModel: ChatModelId;
+    repairModel: ChatModelId;
+    subAgentId: string;
+    managerWorkOrder: string;
+    subAgentReport: string;
+    managerSignOff: string;
+    diagnosis: string;
+    configPatch: Partial<SearchRunConfig>;
+    source: 'manager_subagent' | 'deterministic_guard';
+  };
+
+  if (registeredAutoHealPlanner) {
+    proposal = await registeredAutoHealPlanner({
+      kind: s.kind,
+      title: s.title,
+      stage: issue.stage,
+      issueCode: issue.issueCode,
+      issueSummary: issue.issueSummary,
+      errorDetail: issue.errorDetail,
+      currentConfig: s.liveConfig,
+      telemetry: issue.telemetry,
+      previousPatchKeys: s.appliedPatches.flatMap((p) => p.patchKeys),
+      managerModel: s.managerModel,
+      repairModel: s.repairSubAgentModel,
+      subAgentId,
+      onProgress: (phase, info) => {
+        if (!s.activeSubAgent) return;
+        s.activeSubAgent.status = phase;
+        if (info.workOrder) s.activeSubAgent.workOrder = info.workOrder;
+        s.updatedAt = new Date().toISOString();
+        if (phase === 'dispatched') {
+          updateOrchestrationStage(
+            sessionId,
+            issue.stage,
+            'paused',
+            `Dispatched Sub-Agent ${subAgentId} (${s.repairSubAgentModel})`
+          );
+          recordOrchestrationEvent(sessionId, {
+            level: 'heal',
+            stage: issue.stage,
+            message: `Manager (${s.managerModel}) issued Work Order & dispatched Repair Sub-Agent ${subAgentId} (${s.repairSubAgentModel}).`,
+            detail: info.workOrder,
+          });
+        } else if (phase === 'verifying') {
+          updateOrchestrationStage(
+            sessionId,
+            issue.stage,
+            'paused',
+            `Manager (${s.managerModel}) verifying Sub-Agent ${subAgentId} repair`
+          );
+          recordOrchestrationEvent(sessionId, {
+            level: 'heal',
+            stage: issue.stage,
+            message: `Sub-Agent ${subAgentId} (${s.repairSubAgentModel}) submitted repair for Manager (${s.managerModel}) sign-off.`,
+            detail: info.subAgentReport,
+          });
+        }
+      },
+    });
+  } else {
+    proposal = {
+      managerModel: s.managerModel,
+      repairModel: s.repairSubAgentModel,
+      subAgentId,
+      managerWorkOrder: 'No diagnostic planner registered.',
+      subAgentReport: 'Unable to execute automatic repair.',
+      managerSignOff: 'No patch applied.',
+      diagnosis: 'No diagnostic planner registered; unable to generate automatic patch.',
+      configPatch: {},
+      source: 'deterministic_guard',
+    };
+  }
+
+  // Respect operator Abort if clicked while diagnosing/repairing
+  if ((s.status as OrchestrationStatus) === 'aborted') {
+    s.activeSubAgent = null;
+    const abortedRec: OrchestrationAutoHealRecord = {
+      id: `heal_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      attempt: attemptNum,
+      timestamp: new Date().toISOString(),
+      stage: issue.stage,
+      issueCode: issue.issueCode,
+      issueSummary: issue.issueSummary,
+      managerModel: proposal.managerModel,
+      repairModel: proposal.repairModel,
+      subAgentId: proposal.subAgentId,
+      managerWorkOrder: proposal.managerWorkOrder,
+      subAgentReport: proposal.subAgentReport,
+      managerSignOff: 'Aborted by operator before resume.',
+      diagnosis: proposal.diagnosis,
+      source: proposal.source,
+      patchKeys: [],
+      configPatch: {},
+      outcome: 'aborted',
+      durationMs: Date.now() - startedAt,
+    };
+    s.autoHealHistory.push(abortedRec);
+    throw new OrchestrationAbortedError();
+  }
+
+  // STEP 3: MANAGER SANITIZES & APPLIES SUB-AGENT PATCH
+  const sanitizedPatch = sanitizeLiveConfigPatch(proposal.configPatch);
+  const patchKeys = Object.keys(sanitizedPatch);
+
+  if (patchKeys.length === 0) {
+    s.activeSubAgent = null;
+    s.status = 'running';
+    s.pauseCheckpointStage = null;
+    updateOrchestrationStage(sessionId, issue.stage, 'running');
+    const noPatchRec: OrchestrationAutoHealRecord = {
+      id: `heal_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      attempt: attemptNum,
+      timestamp: new Date().toISOString(),
+      stage: issue.stage,
+      issueCode: issue.issueCode,
+      issueSummary: issue.issueSummary,
+      managerModel: proposal.managerModel,
+      repairModel: proposal.repairModel,
+      subAgentId: proposal.subAgentId,
+      managerWorkOrder: proposal.managerWorkOrder,
+      subAgentReport: proposal.subAgentReport,
+      managerSignOff: 'Manager found no safe additional config patch; resuming.',
+      diagnosis: proposal.diagnosis,
+      source: proposal.source,
+      patchKeys: [],
+      configPatch: {},
+      outcome: 'no_safe_patch',
+      durationMs: Date.now() - startedAt,
+    };
+    s.autoHealHistory.push(noPatchRec);
+    recordOrchestrationEvent(sessionId, {
+      level: 'warn',
+      stage: issue.stage,
+      message: `Manager (${s.managerModel}) found no additional safe patch from Sub-Agent ${subAgentId}; resuming.`,
+      detail: proposal.diagnosis,
+    });
+    return { healed: false, patchedConfig: null, record: noPatchRec };
+  }
+
+  patchOrchestrationSession(
+    sessionId,
+    sanitizedPatch,
+    `[Auto-Heal #${attemptNum} · Manager ${proposal.managerModel} -> Sub-Agent ${proposal.subAgentId} (${proposal.repairModel})] ${proposal.subAgentReport}`
+  );
+
+  // Brief settle window so live pollers visibly observe the paused -> patched -> verifying transition
+  await new Promise((resolve) => setTimeout(resolve, 450));
+
+  if ((s.status as OrchestrationStatus) === 'aborted') {
+    s.activeSubAgent = null;
+    throw new OrchestrationAbortedError();
+  }
+
+  // STEP 4: MANAGER SIGNS OFF & RESUMES THE SYSTEM (GO!)
+  s.activeSubAgent = null;
+  s.status = 'running';
+  s.pauseCheckpointStage = null;
+  s.updatedAt = new Date().toISOString();
+  updateOrchestrationStage(
+    sessionId,
+    issue.stage,
+    'running',
+    `Resumed after Sub-Agent ${proposal.subAgentId} repair (${patchKeys.join(', ')})`
+  );
+
+  const healRecord: OrchestrationAutoHealRecord = {
+    id: `heal_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+    attempt: attemptNum,
+    timestamp: new Date().toISOString(),
+    stage: issue.stage,
+    issueCode: issue.issueCode,
+    issueSummary: issue.issueSummary,
+    managerModel: proposal.managerModel,
+    repairModel: proposal.repairModel,
+    subAgentId: proposal.subAgentId,
+    managerWorkOrder: proposal.managerWorkOrder,
+    subAgentReport: proposal.subAgentReport,
+    managerSignOff: proposal.managerSignOff,
+    diagnosis: proposal.diagnosis,
+    source: proposal.source,
+    patchKeys,
+    configPatch: sanitizedPatch,
+    outcome: 'healed_and_resumed',
+    durationMs: Date.now() - startedAt,
+  };
+  s.autoHealHistory.push(healRecord);
+
+  recordOrchestrationEvent(sessionId, {
+    level: 'heal',
+    stage: issue.stage,
+    message: `Manager (${proposal.managerModel}) signed off Sub-Agent ${proposal.subAgentId} (${proposal.repairModel}) patch (${patchKeys.join(', ')}) and resumed orchestration.`,
+    detail: proposal.managerSignOff,
+  });
+
+  return {
+    healed: true,
+    patchedConfig: s.liveConfig,
+    record: healRecord,
+  };
 }
 
 export function abortOrchestrationSession(sessionId: string): OrchestrationSessionView | null {

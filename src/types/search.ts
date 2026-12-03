@@ -674,6 +674,7 @@ export type OrchestrationStatus =
   | 'running'
   | 'pause_requested'
   | 'paused'
+  | 'auto_healing'
   | 'completed'
   | 'failed'
   | 'aborted';
@@ -681,7 +682,7 @@ export type OrchestrationStatus =
 export interface OrchestrationEventItem {
   id: string;
   timestamp: string;
-  level: 'info' | 'warn' | 'error' | 'patch' | 'checkpoint';
+  level: 'info' | 'warn' | 'error' | 'patch' | 'checkpoint' | 'heal';
   stage: string;
   message: string;
   detail?: string;
@@ -693,6 +694,37 @@ export interface OrchestrationPatchRecord {
   note: string;
   patchKeys: string[];
   configPatch: Partial<SearchRunConfig>;
+}
+
+export interface ActiveRepairSubAgentView {
+  id: string;
+  managerModel: ChatModelId;
+  repairModel: ChatModelId;
+  stage: string;
+  workOrder: string;
+  status: 'briefing' | 'dispatched' | 'verifying';
+  startedAt: string;
+}
+
+export interface OrchestrationAutoHealRecord {
+  id: string;
+  attempt: number;
+  timestamp: string;
+  stage: string;
+  issueCode: string;
+  issueSummary: string;
+  managerModel: ChatModelId;
+  repairModel: ChatModelId;
+  subAgentId: string;
+  managerWorkOrder: string;
+  subAgentReport: string;
+  managerSignOff: string;
+  diagnosis: string;
+  source: 'manager_subagent' | 'deterministic_guard';
+  patchKeys: string[];
+  configPatch: Partial<SearchRunConfig>;
+  outcome: 'healed_and_resumed' | 'no_safe_patch' | 'aborted' | 'budget_exhausted';
+  durationMs: number;
 }
 
 export interface OrchestrationStageRecord {
@@ -712,6 +744,13 @@ export interface OrchestrationSessionView {
   currentStage: string;
   pauseCheckpointStage?: string | null;
   progressPercent: number;
+  autoHealEnabled: boolean;
+  maxAutoHealAttempts: number;
+  autoHealAttempts: number;
+  managerModel: ChatModelId;
+  repairSubAgentModel: ChatModelId;
+  activeSubAgent?: ActiveRepairSubAgentView | null;
+  autoHealHistory: OrchestrationAutoHealRecord[];
   stages: OrchestrationStageRecord[];
   events: OrchestrationEventItem[];
   appliedPatches: OrchestrationPatchRecord[];

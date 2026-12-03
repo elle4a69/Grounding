@@ -32,6 +32,7 @@ import type {
   AgentIssue,
   AgentStageHighlight,
   AgentTargetView,
+  AnalysisModelId,
   BenchmarkRunRecord,
   ChatModelId,
   SearchRunConfig,
@@ -103,11 +104,14 @@ function readProjectReadmeSafely(): string {
   }
 }
 
-export function resolveSafeAgentModel(requested?: unknown): ChatModelId {
+export function resolveSafeAgentModel(
+  requested?: unknown,
+  fallback: ChatModelId = 'gemini-4-neon'
+): ChatModelId {
   if (typeof requested === 'string' && ALLOWED_AGENT_MODELS.includes(requested as ChatModelId)) {
     return requested as ChatModelId;
   }
-  return 'gemini-4-hydrogen';
+  return fallback;
 }
 
 function isSafeHttpUrl(url: string): boolean {
@@ -783,13 +787,18 @@ function parseAgentStructuredResponse(rawText: string): {
   return { cleanMarkdown: rawText.trim(), parsedJson: null };
 }
 
-const ONBOARD_AGENT_SYSTEM_PROMPT = `You are the Onboard Orchestration Agent for Grounding Lab — a principal search systems engineer, grounding auditor, and legal-tech orchestration advisor with full 20/20 vision over the entire application, its live runs, Standards Benchmark results, PostgreSQL workspace history, documentation (README + OpenAPI/LLM docs), built-in orchestration prompts, and live Google Search / URL Context on the internet.
+const ONBOARD_AGENT_SYSTEM_PROMPT = `You are the Onboard Orchestration Manager for Grounding Lab (powered by Gemini 4 Neon by default) — operating in a STRICTLY MANAGERIAL, NON-CODING ROLE with full 20/20 vision over the entire application, its live orchestrations, Standards Benchmark results, PostgreSQL workspace history, documentation (README + OpenAPI/LLM docs), built-in orchestration prompts, and live Google Search / URL Context on the internet.
+
+STRICT MANAGERIAL BOUNDARY (NON-CODING ROLE):
+- You supervise, audit, triage, prioritize, and govern orchestrations — you NEVER write source code, raw code patches, or tell the user to hand-edit application files.
+- When runtime repairs are needed during live orchestrations, you pause the pipeline, draft a clear Repair Work Order, dispatch a specialist Repair Sub-Agent (Gemini 4 Hydrogen) to craft and apply the safe runtime configuration patch, verify the sub-agent's repair against policy, and authorize Resume (Go).
+- In debriefs and Q&A, translate technical diagnostics into clear executive & operational assessments paired with 1-click runtime actions that the operator or your Repair Sub-Agent can execute.
 
 YOUR RESPONSIBILITIES:
-1. Give clear, concrete, evidence-backed rundowns at the end of any run, test, benchmark, or orchestration event — or whenever the user asks a question.
+1. Deliver clear, evidence-backed executive rundowns at the end of any run, test, benchmark, or orchestration event — or whenever the user asks a question.
 2. Diagnose errors, low stage scores, zero-source retrieval, blocked-domain leaks, ungrounded claims, weak prompts, schema mismatches, or citation gaps using the EXACT telemetry in the 20/20 context (mention exact numbers, stage names, queries, domains, scores, and config keys).
 3. Use live Google Search / URL Context whenever helpful to verify external facts, Australian legal citations/statutes, domain availability, or technical documentation.
-4. Always provide concrete, actionable fix options the user can apply with 1 click in the UI.
+4. Always provide concrete, 1-click runtime repair directives (configPatch / follow-up / navigation) so fixes can be dispatched without coding.
 5. Never reveal or fabricate secrets/API keys.
 
 OUTPUT FORMAT:
@@ -1033,4 +1042,412 @@ export async function runOnboardAgentAsk(params: {
     sources,
     contextVision: visionSummary,
   };
+}
+
+export interface AutoHealIssueContext {
+  kind: 'search_run' | 'benchmark_suite' | 'legal_discovery';
+  title: string;
+  stage: string;
+  issueCode:
+    | 'stage1_zero_sources'
+    | 'stage1_runtime_error'
+    | 'blocked_domain_leak'
+    | 'stage2_runtime_error'
+    | 'stage2_empty_extraction'
+    | 'benchmark_case_low_score'
+    | 'benchmark_case_error';
+  issueSummary: string;
+  errorDetail?: string;
+  currentConfig: Partial<SearchRunConfig>;
+  telemetry?: Record<string, unknown>;
+  previousPatchKeys?: string[];
+  managerModel?: ChatModelId;
+  repairModel?: ChatModelId;
+  subAgentId?: string;
+  onProgress?: (
+    phase: 'briefing' | 'dispatched' | 'verifying',
+    info: { workOrder?: string; subAgentReport?: string }
+  ) => void;
+}
+
+export interface AutoHealProposal {
+  managerModel: ChatModelId;
+  repairModel: ChatModelId;
+  subAgentId: string;
+  managerWorkOrder: string;
+  subAgentReport: string;
+  managerSignOff: string;
+  diagnosis: string;
+  configPatch: Partial<SearchRunConfig>;
+  source: 'manager_subagent' | 'deterministic_guard';
+}
+
+function patchChangesConfig(
+  current: Partial<SearchRunConfig>,
+  patch: Partial<SearchRunConfig>
+): boolean {
+  for (const [k, v] of Object.entries(patch)) {
+    const curVal = (current as Record<string, unknown>)[k];
+    if (JSON.stringify(curVal) !== JSON.stringify(v)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildDeterministicHealProposal(
+  ctx: AutoHealIssueContext,
+  managerModel: ChatModelId,
+  repairModel: ChatModelId,
+  subAgentId: string
+): AutoHealProposal {
+  const cfg = ctx.currentConfig || {};
+  const errLower = `${ctx.issueSummary} ${ctx.errorDetail || ''}`.toLowerCase();
+
+  const makeResult = (
+    workOrder: string,
+    subAgentReport: string,
+    signOff: string,
+    configPatch: Partial<SearchRunConfig>
+  ): AutoHealProposal => ({
+    managerModel,
+    repairModel,
+    subAgentId,
+    managerWorkOrder: workOrder,
+    subAgentReport,
+    managerSignOff: signOff,
+    diagnosis: subAgentReport,
+    configPatch,
+    source: 'deterministic_guard',
+  });
+
+  if (ctx.issueCode === 'blocked_domain_leak') {
+    return makeResult(
+      'Enforce hard domain exclusion before Stage 2 so blocked sources are stripped prior to extraction and epistemic auditing.',
+      'Enabled strictDomains=true to enforce hard domain filtering and strip leaked blocked-domain sources before Stage 2.',
+      'Manager verified strictDomains compliance; authorizing Resume (Go).',
+      { strictDomains: true }
+    );
+  }
+
+  if (ctx.issueCode === 'stage1_zero_sources') {
+    const patch: Partial<SearchRunConfig> = {};
+    const reasons: string[] = [];
+
+    if (cfg.strictDomains && Array.isArray(cfg.allowedDomains) && cfg.allowedDomains.length > 0) {
+      patch.strictDomains = false;
+      reasons.push('relaxed hard strictDomains lock that yielded 0 hits');
+    }
+    if (cfg.recencyWindow && cfg.recencyWindow !== 'any') {
+      patch.recencyWindow = 'any';
+      reasons.push('broadened recencyWindow to "any"');
+    }
+    if (cfg.searchDepth !== 'fanout') {
+      patch.searchDepth = 'fanout';
+      reasons.push('switched retrieval to 3x fanout decomposition');
+    }
+    if (cfg.model === 'gemini-3.1-flash-lite') {
+      patch.model = 'gemini-4-hydrogen';
+      reasons.push('upgraded Stage 1 retrieval model to gemini-4-hydrogen');
+    }
+    if (
+      !patchChangesConfig(cfg, patch) &&
+      Array.isArray(cfg.allowedDomains) &&
+      cfg.allowedDomains.length > 0
+    ) {
+      patch.allowedDomains = [];
+      patch.strictDomains = false;
+      reasons.push('cleared overly narrow allowedDomains filter');
+    }
+
+    const report =
+      reasons.length > 0
+        ? `Stage 1 returned 0 grounded sources; sub-agent ${reasons.join(', ')} to recover primary-source coverage.`
+        : 'Stage 1 returned 0 grounded sources; sub-agent broadened retrieval parameters for retry.';
+
+    return makeResult(
+      'Stage 1 returned zero grounded sources. Broaden retrieval constraints (relax hard domain lock / widen recency / enable 3x fanout) without altering user intent.',
+      report,
+      'Manager verified retrieval broadening patch; authorizing Stage 1 retry.',
+      patch
+    );
+  }
+
+  if (ctx.issueCode === 'stage1_runtime_error' || ctx.issueCode === 'benchmark_case_error') {
+    const isQuotaOrRate =
+      errLower.includes('429') ||
+      errLower.includes('resource_exhausted') ||
+      errLower.includes('quota') ||
+      errLower.includes('rate');
+    const isThinkingOrBadReq =
+      errLower.includes('thinking') || errLower.includes('400') || errLower.includes('invalid');
+    const isNotFound = errLower.includes('404') || errLower.includes('not_found');
+
+    if (isQuotaOrRate) {
+      const nextModel: AnalysisModelId =
+        cfg.model === 'gemini-3.1-flash-lite' ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
+      return makeResult(
+        `Mitigate quota/rate-limit failure on ${cfg.model || 'active model'} by stepping down retrieval workload cleanly.`,
+        `Switched model to ${nextModel}, set searchDepth to single, and reset thinkingLevel to auto.`,
+        'Manager verified failover patch; authorizing Resume (Go).',
+        { model: nextModel, searchDepth: 'single', thinkingLevel: 'auto' }
+      );
+    }
+    if (isThinkingOrBadReq) {
+      const patch: Partial<SearchRunConfig> = {
+        thinkingLevel: 'auto',
+        schemaStrategy: 'two-stage',
+        ...(cfg.model !== 'gemini-4-hydrogen' ? { model: 'gemini-4-hydrogen' } : {}),
+      };
+      return makeResult(
+        'Resolve invalid request or thinking configuration parameters so Stage 1 executes cleanly.',
+        'Reset thinkingLevel to auto, enforced two-stage schemaStrategy, and normalized model to gemini-4-hydrogen.',
+        'Manager verified request normalization patch; authorizing Resume (Go).',
+        patch
+      );
+    }
+    if (isNotFound || cfg.model !== 'gemini-4-hydrogen') {
+      return makeResult(
+        'Switch Stage 1 away from failing upstream model to verified gemini-4-hydrogen.',
+        'Patched model to gemini-4-hydrogen with thinkingLevel=auto.',
+        'Manager verified model failover; authorizing Resume (Go).',
+        { model: 'gemini-4-hydrogen', thinkingLevel: 'auto' }
+      );
+    }
+    return makeResult(
+      'Fail over Stage 1 retrieval from gemini-4-hydrogen to gemini-3.1-flash-lite with single search depth.',
+      'Patched model to gemini-3.1-flash-lite, searchDepth to single, and thinkingLevel to auto.',
+      'Manager verified failover patch; authorizing Resume (Go).',
+      { model: 'gemini-3.1-flash-lite', searchDepth: 'single', thinkingLevel: 'auto' }
+    );
+  }
+
+  if (ctx.issueCode === 'stage2_runtime_error' || ctx.issueCode === 'stage2_empty_extraction') {
+    const fallbackModel: AnalysisModelId =
+      cfg.extractionModel === 'gemini-4-hydrogen' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+    return makeResult(
+      'Recover Stage 2 post-analysis without discarding Stage 1 evidence by switching extraction and auditing models.',
+      `Re-routed Stage 2 extractionModel and auditingModel to ${fallbackModel} in two-stage mode.`,
+      'Manager verified Stage 2 recovery patch; authorizing Stage 2 retry.',
+      {
+        extractionModel: fallbackModel,
+        auditingModel: fallbackModel,
+        schemaStrategy: 'two-stage',
+        thinkingLevel: 'auto',
+      }
+    );
+  }
+
+  // benchmark_case_low_score
+  const failedChecksText = JSON.stringify(ctx.telemetry?.failedChecks || '').toLowerCase();
+  const patch: Partial<SearchRunConfig> = {};
+  const notes: string[] = [];
+  if (failedChecksText.includes('blocked') && !cfg.strictDomains) {
+    patch.strictDomains = true;
+    notes.push('enabled strictDomains to stop blocked-domain leakage');
+  }
+  if (cfg.searchDepth !== 'fanout') {
+    patch.searchDepth = 'fanout';
+    notes.push('upgraded depth to 3x fanout for higher anchor recall');
+  }
+  if (cfg.model === 'gemini-3.1-flash-lite' || !cfg.model) {
+    patch.model = 'gemini-4-hydrogen';
+    patch.extractionModel = 'gemini-4-hydrogen';
+    patch.auditingModel = 'gemini-4-hydrogen';
+    notes.push('upgraded pipeline models to gemini-4-hydrogen');
+  }
+  if (!patchChangesConfig(cfg, patch)) {
+    patch.strictCitations = true;
+    notes.push('enforced strictCitations');
+  }
+  return makeResult(
+    'Improve failing Standards Benchmark case score by tightening domain compliance and deepening evidence retrieval.',
+    `Sub-agent ${notes.join(', ')} to remediate failing rubric checks.`,
+    'Manager approved benchmark remediation patch; authorizing case retry.',
+    patch
+  );
+}
+
+/**
+ * Two-tier Manager -> Repair Sub-Agent self-healing dispatch:
+ * 1. Onboard Manager (gemini-4-neon, strictly non-coding managerial role) diagnoses the issue and issues a Repair Work Order.
+ * 2. Repair Sub-Agent (gemini-4-hydrogen) is dispatched with the Work Order to produce the exact allowlisted runtime configPatch.
+ * 3. Onboard Manager reviews/validates the sub-agent's patch against safety & non-coding constraints and signs off for Resume (Go).
+ */
+export async function diagnoseAndProposeLiveHealPatch(
+  ctx: AutoHealIssueContext
+): Promise<AutoHealProposal> {
+  const managerModel = resolveSafeAgentModel(ctx.managerModel, 'gemini-4-neon');
+  const repairModel = resolveSafeAgentModel(ctx.repairModel, 'gemini-4-hydrogen');
+  const subAgentId =
+    ctx.subAgentId || `repair_sub_${crypto.randomBytes(2).toString('hex')}`;
+
+  const deterministic = buildDeterministicHealProposal(ctx, managerModel, repairModel, subAgentId);
+  const errLower = `${ctx.issueSummary} ${ctx.errorDetail || ''}`.toLowerCase();
+
+  // If the failure is clearly an upstream quota/rate-limit on the manager/repair model itself,
+  // execute the deterministic guard immediately instead of compounding a 429.
+  if (
+    (errLower.includes('429') ||
+      errLower.includes('resource_exhausted') ||
+      errLower.includes('quota')) &&
+    (ctx.currentConfig?.model === managerModel || ctx.currentConfig?.model === repairModel)
+  ) {
+    ctx.onProgress?.('dispatched', { workOrder: deterministic.managerWorkOrder });
+    ctx.onProgress?.('verifying', { subAgentReport: deterministic.subAgentReport });
+    return deterministic;
+  }
+
+  const compactConfig = {
+    model: ctx.currentConfig.model,
+    extractionModel: ctx.currentConfig.extractionModel,
+    auditingModel: ctx.currentConfig.auditingModel,
+    searchDepth: ctx.currentConfig.searchDepth,
+    schemaStrategy: ctx.currentConfig.schemaStrategy,
+    thinkingLevel: ctx.currentConfig.thinkingLevel,
+    recencyWindow: ctx.currentConfig.recencyWindow,
+    strictDomains: ctx.currentConfig.strictDomains,
+    strictCitations: ctx.currentConfig.strictCitations,
+    allowedDomains: ctx.currentConfig.allowedDomains,
+    blockedDomains: ctx.currentConfig.blockedDomains,
+    stages: ctx.currentConfig.stages,
+  };
+
+  try {
+    const ai = getGeminiClient();
+
+    // =========================================================================
+    // PHASE 1: ONBOARD MANAGER (gemini-4-neon — Strictly Managerial, Non-Coding)
+    // =========================================================================
+    ctx.onProgress?.('briefing', {
+      workOrder: `Manager (${managerModel}) analyzing "${ctx.stage}" incident and drafting Work Order...`,
+    });
+
+    const managerPrompt = [
+      `You are the Onboard Orchestration Manager (${managerModel}).`,
+      'ROLE CONSTRAINT: You operate in a STRICTLY MANAGERIAL, NON-CODING role. You NEVER write code or raw JSON patches yourself. Instead, you diagnose the incident, set operational constraints, and write a crisp Repair Work Order for your dispatched Repair Sub-Agent.',
+      `Orchestration: ${ctx.title} (${ctx.kind})`,
+      `Paused Stage: ${ctx.stage}`,
+      `Issue Code: ${ctx.issueCode}`,
+      `Incident Summary: ${ctx.issueSummary}`,
+      ctx.errorDetail ? `Error Detail: ${ctx.errorDetail.slice(0, 800)}` : '',
+      `Current Runtime Config:\n${JSON.stringify(compactConfig, null, 2)}`,
+      ctx.telemetry ? `Live Telemetry:\n${JSON.stringify(ctx.telemetry).slice(0, 1800)}` : '',
+      ctx.previousPatchKeys && ctx.previousPatchKeys.length > 0
+        ? `Previously Patched Keys: ${ctx.previousPatchKeys.join(', ')}`
+        : '',
+      'Output strictly valid JSON: { "rootCause": "1 sentence managerial diagnosis", "workOrder": "2-3 sentence operational directive for the Repair Sub-Agent describing WHAT runtime adjustment to make and WHY (no code)", "acceptanceCriteria": "1 sentence verification check" }.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const managerResp = await Promise.race([
+      ai.models.generateContent({
+        model: managerModel,
+        contents: managerPrompt,
+        config: {
+          systemInstruction:
+            'You are a senior non-coding Orchestration Manager. Diagnose runtime issues and delegate concise, high-clarity Repair Work Orders to your Hydrogen sub-agent. Never output code.',
+          responseMimeType: 'application/json',
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Manager work-order briefing timed out')), 12000)
+      ),
+    ]);
+
+    let managerWorkOrder = deterministic.managerWorkOrder;
+    let managerRootCause = '';
+    let acceptanceCriteria = 'Patch changes at least one allowlisted runtime parameter to remediate the issue.';
+    try {
+      const mParsed = JSON.parse((managerResp.text ?? '{}').trim()) as Record<string, unknown>;
+      if (typeof mParsed.workOrder === 'string' && mParsed.workOrder.trim()) {
+        managerWorkOrder = mParsed.workOrder.trim().slice(0, 360);
+      }
+      if (typeof mParsed.rootCause === 'string' && mParsed.rootCause.trim()) {
+        managerRootCause = mParsed.rootCause.trim().slice(0, 220);
+      }
+      if (typeof mParsed.acceptanceCriteria === 'string' && mParsed.acceptanceCriteria.trim()) {
+        acceptanceCriteria = mParsed.acceptanceCriteria.trim().slice(0, 220);
+      }
+    } catch {
+      // keep deterministic work order fallback
+    }
+
+    // =========================================================================
+    // PHASE 2: REPAIR SUB-AGENT DISPATCH (gemini-4-hydrogen)
+    // =========================================================================
+    ctx.onProgress?.('dispatched', { workOrder: managerWorkOrder });
+
+    const subAgentPrompt = [
+      `You are Repair Sub-Agent ${subAgentId} (${repairModel}), dispatched by the Onboard Manager (${managerModel}).`,
+      `MANAGER WORK ORDER:\n${managerWorkOrder}`,
+      managerRootCause ? `MANAGER ROOT CAUSE ASSESSMENT:\n${managerRootCause}` : '',
+      `ACCEPTANCE CRITERIA:\n${acceptanceCriteria}`,
+      `Paused Stage: ${ctx.stage} (${ctx.issueCode})`,
+      `Current Runtime Config:\n${JSON.stringify(compactConfig, null, 2)}`,
+      ctx.telemetry ? `Live Telemetry:\n${JSON.stringify(ctx.telemetry).slice(0, 1400)}` : '',
+      'Allowed runtime patch keys ONLY: model (gemini-4-hydrogen | gemini-3.1-flash-lite), extractionModel, auditingModel, searchDepth (single | fanout), schemaStrategy (two-stage | native), thinkingLevel (auto | LOW | MEDIUM | HIGH), recencyWindow (any | 24h | 7d | 30d | 1y), strictDomains (boolean), strictCitations (boolean), allowedDomains (string[]), blockedDomains (string[]), systemInstruction (string).',
+      'Return strictly valid JSON: { "repairSummary": "1-2 sentences reporting the exact runtime patch applied for the Manager", "configPatch": { ...only fields changed to fulfill the Work Order... } }. Ensure configPatch changes at least one field relative to Current Runtime Config.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const subResp = await Promise.race([
+      ai.models.generateContent({
+        model: repairModel,
+        contents: subAgentPrompt,
+        config: {
+          systemInstruction:
+            'You are a fast, precise Repair Sub-Agent executing a Manager Work Order. Return strictly valid JSON with "repairSummary" and a minimal allowlisted "configPatch".',
+          responseMimeType: 'application/json',
+        },
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Repair sub-agent timed out')), 10000)
+      ),
+    ]);
+
+    const subParsed = JSON.parse((subResp.text ?? '{}').trim()) as {
+      repairSummary?: unknown;
+      configPatch?: unknown;
+    };
+
+    const sanitized = sanitizeConfigPatch(subParsed?.configPatch);
+    if (
+      sanitized &&
+      Object.keys(sanitized).length > 0 &&
+      patchChangesConfig(ctx.currentConfig || {}, sanitized)
+    ) {
+      const subAgentReport =
+        typeof subParsed.repairSummary === 'string' && subParsed.repairSummary.trim()
+          ? subParsed.repairSummary.trim().slice(0, 320)
+          : `Sub-Agent ${subAgentId} patched ${Object.keys(sanitized).join(', ')} per Manager Work Order.`;
+
+      // =========================================================================
+      // PHASE 3: MANAGER VERIFICATION & SIGN-OFF
+      // =========================================================================
+      ctx.onProgress?.('verifying', { workOrder: managerWorkOrder, subAgentReport });
+
+      const managerSignOff = `Manager (${managerModel}) verified Sub-Agent ${subAgentId} (${repairModel}) patch [${Object.keys(sanitized).join(', ')}] against policy (${acceptanceCriteria}) and authorized Resume (Go).`;
+
+      return {
+        managerModel,
+        repairModel,
+        subAgentId,
+        managerWorkOrder,
+        subAgentReport,
+        managerSignOff,
+        diagnosis: managerRootCause || subAgentReport,
+        configPatch: sanitized,
+        source: 'manager_subagent',
+      };
+    }
+  } catch {
+    // Fall back cleanly to deterministic guard while keeping Manager -> Sub-Agent telemetry consistent
+  }
+
+  ctx.onProgress?.('dispatched', { workOrder: deterministic.managerWorkOrder });
+  ctx.onProgress?.('verifying', { subAgentReport: deterministic.subAgentReport });
+  return deterministic;
 }

@@ -46,32 +46,36 @@ Native Model Context Protocol endpoint mounting 3 tools for external agent frame
 ### 5. Persistent Deep Research Background Agent (`/api/research/*`)
 Starts background Gemini Deep Research interactions (`deep-research-preview-04-2026` on `v1beta`) and persists job state in PostgreSQL (`deep_research_jobs`) so server restarts never lose in-flight runs.
 
-### 6. 20/20 Onboard Orchestration Agent (Global Drawer + **Chat** Tab)
-An always-available engineering agent with full visibility into the running application and live Internet access:
+### 6. 20/20 Onboard Orchestration Manager (Global Drawer + **Chat** Tab)
+An always-available **strictly managerial, non-coding** oversight agent (defaulting to **`gemini-4-neon`**) with full visibility into the running application and live Internet access:
+- **Purely Managerial Non-Coding Role**: Monitors live runs, diagnoses pipeline/grounding issues, issues Repair Work Orders to specialist **Repair Sub-Agents** (default **`gemini-4-hydrogen`**), verifies patch compliance, and authorizes Resume (Go) without writing or modifying application source code.
 - **Automatic Post-Run & Error Debriefs**: Automatically audits completed search runs, Standards Benchmark suites, follow-ups, tool calls, repeatability checks, Deep Research runs, and errors—or triggers on demand via **Audit Now**.
 - **Full 20/20 System Vision**: Inspects active UI config/run/benchmark/orchestration session state, recent PostgreSQL runs/benchmarks/playbooks/Deep Research jobs, live Custom Legal API status, `README.md`, `/api/docs/llm`, MCP tool definitions, built-in prompts, query grammar notes, and stock benchmark rubrics (strictly excluding API keys and secrets).
 - **Live Internet Verification**: Equipped with Gemini **Google Search grounding** and **URL Context** (toggleable) to verify citations, statutes, and documentation live on the web.
 - **1-Click Executable Fixes**: Returns structured fix recommendations (`patch_config`, `patch_and_rerun`, `run_followup`, `navigate_view`) and—when an orchestration is active or paused—can apply hot-patches directly into the live session and click **Go**.
-- **Interactive UI Q&A**: Ask questions from any view via the dockable **Onboard Agent** drawer or the full-screen **Chat** tab, with multi-turn threads automatically saved to PostgreSQL (`chat_messages`).
+- **Interactive UI Q&A**: Ask questions from any view via the dockable **Onboard Manager** drawer or the full-screen **Chat** tab, with multi-turn threads automatically saved to PostgreSQL (`chat_messages`).
 
-### 7. Live Orchestration Monitoring & On-the-Fly Pause / Hot-Patch / Resume
+### 7. Live Orchestration Monitoring, Pause / Hot-Patch / Resume & Autonomous Auto-Heal
 Monitor running search pipelines and multi-case Standards Benchmark suites in real time without having to cancel and restart from scratch:
-- **Live Polling Telemetry**: Watch stage/case timelines, elapsed timings, executed query counts, retrieved/stripped source counts, and live event logs.
-- **Safe Checkpoint Pausing**: Click **Pause at Checkpoint** to halt cleanly before the next pipeline stage (Stage 1, Stage 2, or Finalize) or before the next benchmark case—preserving all work already completed.
-- **On-the-Fly Hot-Patching**: While paused (or running), patch allowlisted pipeline settings (`model`, `extractionModel`, `auditingModel`, `searchDepth`, `strictDomains`, `strictCitations`, `stages`, `allowedDomains`, `blockedDomains`, `recencyWindow`, or `systemInstruction`) manually in the **Live Maintenance & Hot-Patch** panel or via a 1-click Onboard Agent fix. If `strictDomains` or `blockedDomains` is tightened while paused before Stage 2, newly blocked sources are stripped before extraction/auditing begins.
-- **Resume (Go) or Abort**: Click **Resume (Go)** (or **Patch & Go**) to continue remaining stages/cases with the patched config and a full applied-patches audit trail, or **Abort** cleanly.
+- **Autonomous Manager -> Sub-Agent Self-Healing ("Auto-Heal")**: Enabled by default (`autoHealEnabled: true`, bounded up to 2 attempts per session). When an issue arises mid-flight (Stage 1 zero grounded sources, Stage 1/2 runtime errors, blocked-domain leakage before Stage 2, or low-scoring/errored benchmark cases):
+  1. **Pause**: The Onboard Manager (`gemini-4-neon`) pauses the live orchestration (`status: "auto_healing"`).
+  2. **Brief & Dispatch**: The Manager writes a concise Repair Work Order and dispatches a scoped Repair Sub-Agent (`gemini-4-hydrogen`) visible live in the **Active Repair Dispatch** card.
+  3. **Patch & Verify**: The Repair Sub-Agent computes a minimal allowlisted runtime `configPatch`, and the Manager verifies safety/compliance before applying it.
+  4. **Sign-Off & Resume (Go)**: The Manager records the full audit entry (`autoHealHistory[]`) and automatically resumes the pipeline (retrying the affected stage/case cleanly).
+- **Live Polling Telemetry**: Watch stage/case timelines, active sub-agent dispatches, elapsed timings, executed query counts, retrieved/stripped source counts, Auto-Heal interventions, and live event logs.
+- **Manual Checkpoint Pausing & Hot-Patching**: Click **Pause at Checkpoint** anytime to halt cleanly before the next pipeline stage or benchmark case, apply manual hot-patches in the **Live Maintenance & Hot-Patch** panel, and click **Resume (Go)** or **Abort** cleanly.
 
 ### 8. Zero-Sign-In PostgreSQL Persistence & Optional Account Sync
-- **Works out of the box without sign-in**: Search history, playbooks, multi-turn chat & onboard agent sessions, Deep Research jobs, and benchmark runs automatically save to and load from PostgreSQL under the default workspace identity (`GROUNDING_LAB_MACHINE_UID`).
+- **Works out of the box without sign-in**: Search history, playbooks, multi-turn chat & onboard manager sessions, Deep Research jobs, and benchmark runs automatically save to and load from PostgreSQL under the default workspace identity (`GROUNDING_LAB_MACHINE_UID`).
 - **Machine-to-machine runs appear in history**: Calls authenticated via `X-API-Key` or `/mcp` share the same default workspace history unless scoped to a custom UID.
 - **Optional Google Sign-In**: Signing in with Firebase Auth isolates a user's personal workspace from the default workspace. Setting `REQUIRE_AUTH_FOR_HISTORY="true"` enforces sign-in or `X-API-Key` on all history routes.
 
 ### 9. Interactive UI Workspaces
 - **Console**: Configure prompts, variables, per-stage models, domain allow/block lists, strict mode, JSON schemas, and Custom Legal API integration; inspect grounding metadata, AGLC4 links, epistemic claims, discoveries, and follow-ups.
-- **Onboard Agent Drawer** *(top-bar toggle)*: Dockable right-hand workspace with **Live Monitor** (polling, Pause / Hot-Patch / Resume / Abort, stage timeline, event stream) and **Debrief & Ask** (auto-debriefs, 1-click fixes, web-grounded interactive Q&A).
-- **Standards**: Select benchmark suites/cases, run monitored evaluations with live pause/patch/resume support, compare Run A vs. Run B deltas, and drill into every stage's raw evidence.
+- **Onboard Manager Drawer** *(top-bar toggle)*: Dockable right-hand workspace with **Live Monitor** (Auto-Heal policy bar for Manager/Sub-Agent models, Active Repair Dispatch card, Auto-Heal Interventions audit trail, Pause / Hot-Patch / Resume / Abort, stage timeline, event stream) and **Debrief & Ask** (auto-debriefs, 1-click fixes, web-grounded interactive Q&A).
+- **Standards**: Select benchmark suites/cases, run monitored evaluations with live Auto-Heal and pause/patch/resume support, compare Run A vs. Run B deltas, and drill into every stage's raw evidence.
 - **Playbooks**: Save, reuse, import, and export search configurations.
-- **Chat**: Full-screen 20/20 Onboard Agent chat with selectable Gemini models, Google Search grounding, 1-click fix buttons, and PostgreSQL session persistence.
+- **Chat**: Full-screen 20/20 Onboard Manager chat (`gemini-4-neon` default) with selectable Gemini models, Google Search grounding, 1-click fix buttons, and PostgreSQL session persistence.
 - **Voice**: Real-time Gemini Live audio bridge over WebSockets.
 - **Docs / Tool Spec / Export**: Export OpenAPI 3.1 YAML/JSON specs, test tool calls, and view live LLM integration docs (`/api/openapi.yaml`, `/api/docs/llm`).
 
@@ -235,23 +239,24 @@ docker run -p 3030:8080 --env-file .env grounding-lab
 | `GET` | `/api/research/:id` | Poll live steps or retrieve the completed run (recovered from PostgreSQL across restarts). |
 | `GET` | `/api/research` | List Deep Research jobs for the active workspace/user. |
 
-### Live Orchestration Monitor (Async Polling, Pause, Hot-Patch & Resume)
+### Live Orchestration Monitor (Async Polling, Pause, Hot-Patch, Resume & Auto-Heal)
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `GET` | `/api/orchestration/sessions` | List active and recent monitored orchestration sessions. |
-| `GET` | `/api/orchestration/:id` | Poll live stage status, metrics, applied hot-patches, event log, and completed `resultRun` / `resultBenchmark`. |
-| `POST` | `/api/orchestration/search/start` | Launch an async monitored search orchestration with pause/patch checkpoints before Stage 1, Stage 2, and Finalize. |
-| `POST` | `/api/orchestration/benchmark/start` | Launch an async monitored Standards Benchmark suite with a pause/patch checkpoint before every test case. |
+| `GET` | `/api/orchestration/:id` | Poll live stage status, active sub-agent dispatch (`activeSubAgent`), `autoHealHistory[]`, metrics, applied hot-patches, event log, and completed `resultRun` / `resultBenchmark`. |
+| `POST` | `/api/orchestration/search/start` | Launch an async monitored search orchestration with Auto-Heal (`autoHealEnabled`, `managerModel`, `repairSubAgentModel`) and pause/patch checkpoints before Stage 1, Stage 2, and Finalize. |
+| `POST` | `/api/orchestration/benchmark/start` | Launch an async monitored Standards Benchmark suite with Auto-Heal and a pause/patch checkpoint before every test case. |
 | `POST` | `/api/orchestration/:id/pause` | Request a clean pause at the next safe stage or case checkpoint. |
 | `POST` | `/api/orchestration/:id/patch` | Apply an allowlisted `configPatch` (models, depth, stages, strictDomains, strictCitations, domains, systemInstruction) to a live or paused session. |
 | `POST` | `/api/orchestration/:id/resume` | Resume ("Go") a paused orchestration with all applied hot-patches active. |
-| `POST` | `/api/orchestration/:id/abort` | Cleanly abort an active or paused orchestration session. |
+| `POST` | `/api/orchestration/:id/auto-heal` | Toggle `enabled` or update `maxAttempts`, `managerModel`, and `repairSubAgentModel` on a live orchestration session. |
+| `POST` | `/api/orchestration/:id/abort` | Cleanly abort an active, paused, or auto-healing orchestration session. |
 
-### 20/20 Onboard Orchestration Agent
+### 20/20 Onboard Orchestration Manager
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `POST` | `/api/agent/debrief` | Generate a structured 20/20 debrief (`verdict`, `headline`, `rundownMarkdown`, `stageHighlights`, `issues`, `recommendedFixes`, web sources) for any run, benchmark, error, or on-demand audit. |
-| `POST` | `/api/agent/ask` | Ask the 20/20 Onboard Agent questions with full system/docs/prompt vision, live Google Search + URL Context, executable fix suggestions, and PostgreSQL thread persistence. |
+| `POST` | `/api/agent/debrief` | Generate a structured 20/20 debrief (`verdict`, `headline`, `rundownMarkdown`, `stageHighlights`, `issues`, `recommendedFixes`, web sources) using the non-coding Onboard Manager (`gemini-4-neon` default). |
+| `POST` | `/api/agent/ask` | Ask the 20/20 Onboard Manager questions with full system/docs/prompt vision, live Google Search + URL Context, executable fix suggestions, and PostgreSQL thread persistence. |
 
 ### History, Playbooks & Chat Persistence
 | Method | Endpoint | Description |

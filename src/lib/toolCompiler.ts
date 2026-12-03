@@ -652,10 +652,10 @@ export function buildOpenApiSpecObject(
     openapi: '3.0.3',
     info: {
       title: `Grounding Lab — ${config.toolName || 'Grounded Search Tool'}`,
-      version: '2.0.0',
+      version: '2.1.0',
       description:
         config.toolDescription ||
-        'Repeatable Gemini grounded search, AusLaw/custom API orchestration, independent per-stage model selection, fail-fast grounding integrity, structured JSON extraction, and stage benchmarking tool.',
+        'Repeatable Gemini grounded search, Stage-1 legal discovery, AGLC4 citation resolution, Standards Benchmarks, live orchestration monitoring with autonomous Manager -> Sub-Agent Auto-Heal, and AusLaw/custom API function calling.',
     },
     servers: [
       {
@@ -1208,6 +1208,175 @@ export function buildOpenApiSpecObject(
               },
             },
           },
+        },
+      },
+      '/api/orchestration/search/start': {
+        post: {
+          operationId: 'start_monitored_search_orchestration',
+          summary: 'Launch an async monitored search orchestration with Auto-Heal and pause/patch checkpoints',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['config'],
+                  properties: {
+                    config: buildPartialBaseConfigSchema(),
+                    autoHealEnabled: { type: 'boolean', default: true },
+                    maxAutoHealAttempts: { type: 'integer', minimum: 1, maximum: 3, default: 2 },
+                    managerModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM, default: 'gemini-4-neon' },
+                    repairSubAgentModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM, default: 'gemini-4-hydrogen' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Created monitored orchestration session.',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/api/orchestration/benchmark/start': {
+        post: {
+          operationId: 'start_monitored_benchmark_orchestration',
+          summary: 'Launch an async monitored Standards Benchmark suite with per-case checkpoints and Auto-Heal',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['suiteId'],
+                  properties: {
+                    suiteId: {
+                      type: 'string',
+                      enum: ['auslaw_legal_discovery', 'ragas_grounding_core', 'strict_domain_compliance'],
+                    },
+                    caseIds: { type: 'array', items: { type: 'string' } },
+                    label: { type: 'string' },
+                    model: { type: 'string', enum: SEARCH_MODEL_ENUM },
+                    extractionModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM },
+                    auditingModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM },
+                    searchDepth: { type: 'string', enum: ['single', 'fanout'], default: 'single' },
+                    strictDomains: { type: 'boolean', default: true },
+                    autoHealEnabled: { type: 'boolean', default: true },
+                    maxAutoHealAttempts: { type: 'integer', minimum: 1, maximum: 3, default: 2 },
+                    managerModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM, default: 'gemini-4-neon' },
+                    repairSubAgentModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM, default: 'gemini-4-hydrogen' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Created monitored benchmark session.',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/api/orchestration/{id}': {
+        get: {
+          operationId: 'poll_orchestration_session',
+          summary: 'Poll live orchestration status, active Repair Sub-Agent dispatch, Auto-Heal history, and final result',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: {
+            '200': {
+              description: 'Current orchestration session view.',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+      '/api/orchestration/{id}/pause': {
+        post: {
+          operationId: 'pause_orchestration_session',
+          summary: 'Pause a running orchestration cleanly at the next stage/case checkpoint',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Updated session.' } },
+        },
+      },
+      '/api/orchestration/{id}/patch': {
+        post: {
+          operationId: 'patch_orchestration_session',
+          summary: 'Apply an allowlisted runtime configPatch mid-flight or while paused',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    configPatch: buildPartialBaseConfigSchema(),
+                    note: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '200': { description: 'Patched session and applied keys.' } },
+        },
+      },
+      '/api/orchestration/{id}/resume': {
+        post: {
+          operationId: 'resume_orchestration_session',
+          summary: 'Resume (Go) a paused orchestration with applied patches',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Resumed session.' } },
+        },
+      },
+      '/api/orchestration/{id}/auto-heal': {
+        post: {
+          operationId: 'update_orchestration_auto_heal',
+          summary: 'Toggle Auto-Heal or change Manager and Repair Sub-Agent models live',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    enabled: { type: 'boolean' },
+                    maxAttempts: { type: 'integer', minimum: 1, maximum: 3 },
+                    managerModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM },
+                    repairSubAgentModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM },
+                  },
+                },
+              },
+            },
+          },
+          responses: { '200': { description: 'Updated session.' } },
+        },
+      },
+      '/api/orchestration/{id}/abort': {
+        post: {
+          operationId: 'abort_orchestration_session',
+          summary: 'Cleanly abort an active, paused, or auto-healing orchestration session',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: { '200': { description: 'Aborted session.' } },
+        },
+      },
+      '/api/agent/debrief': {
+        post: {
+          operationId: 'run_onboard_manager_debrief',
+          summary: 'Generate a 20/20 non-coding Onboard Manager audit with actionable fix recommendations',
+          responses: { '200': { description: 'Structured Manager debrief report.' } },
+        },
+      },
+      '/api/agent/ask': {
+        post: {
+          operationId: 'ask_onboard_manager',
+          summary: 'Ask the 20/20 Onboard Manager questions with full system vision and live Google Search',
+          responses: { '200': { description: 'Manager response with optional recommended fixes and web sources.' } },
         },
       },
     },

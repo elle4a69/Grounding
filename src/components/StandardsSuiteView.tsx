@@ -20,6 +20,7 @@ import type {
   BenchmarkRunRecord,
   BenchmarkSuiteDefinition,
   BenchmarkSuiteId,
+  ChatModelId,
   OrchestrationSessionView,
   SearchDepthMode,
   SearchRunConfig,
@@ -28,6 +29,9 @@ import type {
 interface StandardsSuiteViewProps {
   activeConsoleConfig: SearchRunConfig;
   getAuthHeaders: () => Promise<Record<string, string>>;
+  autoHealEnabled?: boolean;
+  managerModel?: ChatModelId;
+  repairSubAgentModel?: ChatModelId;
   onOrchestrationStarted?: (session: OrchestrationSessionView) => void;
   onOrchestrationUpdated?: (session: OrchestrationSessionView) => void;
   onBenchmarkCompleted?: (run: BenchmarkRunRecord) => void;
@@ -74,6 +78,9 @@ function formatDelta(a: number, b: number): { text: string; cls: string } {
 export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
   activeConsoleConfig,
   getAuthHeaders,
+  autoHealEnabled = true,
+  managerModel = 'gemini-4-neon',
+  repairSubAgentModel = 'gemini-4-hydrogen',
   onOrchestrationStarted,
   onOrchestrationUpdated,
   onBenchmarkCompleted,
@@ -192,6 +199,9 @@ export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
           auditingModel,
           searchDepth,
           strictDomains,
+          autoHealEnabled,
+          managerModel,
+          repairSubAgentModel,
         }),
       });
       const startData = await startResp.json();
@@ -218,6 +228,16 @@ export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
         const session = pollData.session as OrchestrationSessionView;
         onOrchestrationUpdated?.(session);
 
+        if (session.status === 'auto_healing') {
+          setIsPausedLive(false);
+          const sub = session.activeSubAgent;
+          setLiveStatusText(
+            sub
+              ? `Auto-Healing: Manager (${sub.managerModel}) dispatched ${sub.repairModel} (${sub.status})...`
+              : `Auto-Healing: Manager (${session.managerModel}) dispatching ${session.repairSubAgentModel}...`
+          );
+          continue;
+        }
         if (session.status === 'paused') {
           setIsPausedLive(true);
           setLiveStatusText(

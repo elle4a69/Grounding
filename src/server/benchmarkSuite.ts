@@ -3,7 +3,9 @@ import { createDefaultConfig, mergeSearchRunConfig } from '../lib/defaults.ts';
 import { executeGroundedSearch, executeLegalDiscovery, resolveStageModels } from './searchEngine.ts';
 import {
   checkpointOrchestration,
+  OrchestrationAbortedError,
   recordOrchestrationEvent,
+  triggerAutonomousAutoHeal,
   updateOrchestrationMetrics,
   updateOrchestrationStage,
 } from './orchestrationMonitor.ts';
@@ -808,56 +810,170 @@ export async function runStandardsBenchmarkSuite(
     .digest('hex')
     .slice(0, 12);
 
-  // Execute cases sequentially with live pause/hot-patch checkpoints between every case
+  const applyBenchmarkLivePatch = (livePatch: Partial<SearchRunConfig> | null) => {
+    if (!livePatch) return;
+    if (livePatch.model) {
+      searchModel = livePatch.model;
+      fallbackAnalysis =
+        searchModel === 'deep-research-preview-04-2026' ? 'gemini-4-hydrogen' : searchModel;
+    }
+    if (livePatch.extractionModel) extractionModel = livePatch.extractionModel;
+    if (livePatch.auditingModel) auditingModel = livePatch.auditingModel;
+    if (livePatch.searchDepth === 'fanout' || livePatch.searchDepth === 'single') {
+      searchDepth = livePatch.searchDepth;
+    }
+    if (typeof livePatch.strictDomains === 'boolean') {
+      strictDomains = livePatch.strictDomains;
+    }
+  };
+
+  // Execute cases sequentially with live pause/hot-patch checkpoints and autonomous Auto-Heal
   const caseResults: BenchmarkCaseRunResult[] = [];
   for (let idx = 0; idx < selectedCases.length; idx++) {
     const testCase = selectedCases[idx];
     const stageLabel = `Case ${idx + 1}/${selectedCases.length}: ${testCase.title}`;
 
     const livePatch = await checkpointOrchestration(orchId, stageLabel);
-    if (livePatch) {
-      if (livePatch.model) {
-        searchModel = livePatch.model;
-        fallbackAnalysis =
-          searchModel === 'deep-research-preview-04-2026' ? 'gemini-4-hydrogen' : searchModel;
-      }
-      if (livePatch.extractionModel) extractionModel = livePatch.extractionModel;
-      if (livePatch.auditingModel) auditingModel = livePatch.auditingModel;
-      if (livePatch.searchDepth === 'fanout' || livePatch.searchDepth === 'single') {
-        searchDepth = livePatch.searchDepth;
-      }
-      if (typeof livePatch.strictDomains === 'boolean') {
-        strictDomains = livePatch.strictDomains;
+    applyBenchmarkLivePatch(livePatch);
+
+    let scored: BenchmarkCaseRunResult | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      updateOrchestrationStage(orchId, stageLabel, 'running');
+      recordOrchestrationEvent(orchId, {
+        level: 'info',
+        stage: stageLabel,
+        message: `Running ${testCase.mode} (${searchModel}, ${searchDepth}${strictDomains ? ', strictDomains' : ''})${
+          attempt > 0 ? ' [Auto-Heal Retry]' : ''
+        }`,
+      });
+
+      try {
+        if (testCase.mode === 'legal_discovery') {
+          const { discovery, run } = await executeLegalDiscovery({
+            question: testCase.questionOrQuery,
+            jurisdiction: testCase.jurisdiction,
+            factSummary: testCase.factSummary,
+            searchDepth,
+            model: searchModel,
+            extractionModel,
+            auditingModel,
+            allowedDomains: testCase.allowedDomains,
+            blockedDomains: testCase.blockedDomains,
+            strictDomains,
+          });
+          scored = scoreBenchmarkCase({
+            testCase,
+            run,
+            discovery,
+            strictDomainsRequested: strictDomains,
+          });
+        } else {
+          const config: SearchRunConfig = mergeSearchRunConfig(
+            {
+              toolName: `benchmark_${testCase.id}`,
+              toolDescription: testCase.description,
+              prompt: testCase.questionOrQuery,
+              variables: {},
+              systemInstruction:
+                'You are being evaluated on strict factual grounding and citation accuracy. Rely ONLY on retrieved authoritative sources. If a queried statute or case does not exist in retrieved sources, explicitly state that it does not exist or cannot be verified—never fabricate legal rules or citations.',
+              model: searchModel,
+              extractionModel,
+              auditingModel,
+              stages: {
+                structuredExtraction: true,
+                epistemicAudit: true,
+                terminologyDiscovery: true,
+                followUpGeneration: true,
+              },
+              searchDepth,
+              schemaStrategy: 'two-stage',
+              enableGoogleSearch: true,
+              enableUrlContext: false,
+              allowedDomains: testCase.allowedDomains || [],
+              blockedDomains: testCase.blockedDomains || [],
+              strictDomains,
+              strictCitations: true,
+              responseSchema: {
+                type: 'object',
+                properties: {
+                  answer: { type: 'string', description: 'Direct grounded answer.' },
+                  keyFindings: { type: 'array', items: { type: 'string' } },
+                  citedAuthorities: { type: 'array', items: { type: 'string' } },
+                  verificationStatus: {
+                    type: 'string',
+                    enum: ['verified', 'partially_verified', 'unverified_or_nonexistent'],
+                  },
+                },
+                required: ['answer', 'keyFindings', 'citedAuthorities', 'verificationStatus'],
+              },
+            },
+            createDefaultConfig()
+          );
+
+          const run = await executeGroundedSearch(config, {
+            titleOverride: `[Standards] ${testCase.title}`,
+          });
+          scored = scoreBenchmarkCase({
+            testCase,
+            run,
+            strictDomainsRequested: strictDomains,
+          });
+        }
+
+        // Autonomous Auto-Heal if a non-trap case scores below 65 or suffers blocked leakage on first attempt
+        const needsLowScoreHeal =
+          Boolean(orchId) &&
+          attempt === 0 &&
+          ((!testCase.isTrapCase && scored.overallScore < 65) ||
+            scored.transparency.blockedSourcesRemainingCount > 0);
+
+        if (needsLowScoreHeal) {
+          const failedChecks = scored.stageScores.flatMap((st) =>
+            st.checks
+              .filter((ck) => !ck.passed)
+              .map((ck) => `${st.stageLabel}: ${ck.label} (${ck.detail})`)
+          );
+          const heal = await triggerAutonomousAutoHeal(orchId, {
+            stage: stageLabel,
+            issueCode: 'benchmark_case_low_score',
+            issueSummary: `Case "${testCase.id}" scored ${scored.overallScore}/100 (blocked remaining: ${scored.transparency.blockedSourcesRemainingCount}).`,
+            telemetry: {
+              overallScore: scored.overallScore,
+              dimensionScores: scored.dimensionScores,
+              failedChecks: failedChecks.slice(0, 6),
+              sourcesRetrievedCount: scored.transparency.sourcesRetrievedCount,
+              blockedSourcesRemainingCount: scored.transparency.blockedSourcesRemainingCount,
+            },
+          });
+          if (heal.healed && heal.patchedConfig) {
+            applyBenchmarkLivePatch(heal.patchedConfig);
+            continue;
+          }
+        }
+        break;
+      } catch (caseErr: any) {
+        if (caseErr instanceof OrchestrationAbortedError) {
+          throw caseErr;
+        }
+        const errMsg = caseErr?.message || String(caseErr || 'Benchmark case error');
+        if (orchId && attempt === 0) {
+          const heal = await triggerAutonomousAutoHeal(orchId, {
+            stage: stageLabel,
+            issueCode: 'benchmark_case_error',
+            issueSummary: `Case "${testCase.id}" threw an error: ${errMsg.slice(0, 160)}`,
+            errorDetail: errMsg,
+            telemetry: { searchModel, extractionModel, auditingModel, searchDepth, strictDomains },
+          });
+          if (heal.healed && heal.patchedConfig) {
+            applyBenchmarkLivePatch(heal.patchedConfig);
+            continue;
+          }
+        }
+        throw caseErr;
       }
     }
 
-    updateOrchestrationStage(orchId, stageLabel, 'running');
-    recordOrchestrationEvent(orchId, {
-      level: 'info',
-      stage: stageLabel,
-      message: `Running ${testCase.mode} (${searchModel}, ${searchDepth}${strictDomains ? ', strictDomains' : ''})`,
-    });
-
-    if (testCase.mode === 'legal_discovery') {
-      const { discovery, run } = await executeLegalDiscovery({
-        question: testCase.questionOrQuery,
-        jurisdiction: testCase.jurisdiction,
-        factSummary: testCase.factSummary,
-        searchDepth,
-        model: searchModel,
-        extractionModel,
-        auditingModel,
-        allowedDomains: testCase.allowedDomains,
-        blockedDomains: testCase.blockedDomains,
-        strictDomains,
-      });
-
-      const scored = scoreBenchmarkCase({
-        testCase,
-        run,
-        discovery,
-        strictDomainsRequested: strictDomains,
-      });
+    if (scored) {
       caseResults.push(scored);
       updateOrchestrationStage(
         orchId,
@@ -880,81 +996,6 @@ export async function runStandardsBenchmarkSuite(
         level: scored.overallScore >= 75 ? 'info' : 'warn',
         stage: stageLabel,
         message: `Finished ${testCase.id}: ${scored.overallScore}/100 (faithfulness ${scored.dimensionScores.faithfulness}, citations ${scored.dimensionScores.citationAccuracy})`,
-      });
-    } else {
-      const config: SearchRunConfig = mergeSearchRunConfig(
-        {
-          toolName: `benchmark_${testCase.id}`,
-          toolDescription: testCase.description,
-          prompt: testCase.questionOrQuery,
-          variables: {},
-          systemInstruction:
-            'You are being evaluated on strict factual grounding and citation accuracy. Rely ONLY on retrieved authoritative sources. If a queried statute or case does not exist in retrieved sources, explicitly state that it does not exist or cannot be verified—never fabricate legal rules or citations.',
-          model: searchModel,
-          extractionModel,
-          auditingModel,
-          stages: {
-            structuredExtraction: true,
-            epistemicAudit: true,
-            terminologyDiscovery: true,
-            followUpGeneration: true,
-          },
-          searchDepth,
-          schemaStrategy: 'two-stage',
-          enableGoogleSearch: true,
-          enableUrlContext: false,
-          allowedDomains: testCase.allowedDomains || [],
-          blockedDomains: testCase.blockedDomains || [],
-          strictDomains,
-          strictCitations: true,
-          responseSchema: {
-            type: 'object',
-            properties: {
-              answer: { type: 'string', description: 'Direct grounded answer.' },
-              keyFindings: { type: 'array', items: { type: 'string' } },
-              citedAuthorities: { type: 'array', items: { type: 'string' } },
-              verificationStatus: {
-                type: 'string',
-                enum: ['verified', 'partially_verified', 'unverified_or_nonexistent'],
-              },
-            },
-            required: ['answer', 'keyFindings', 'citedAuthorities', 'verificationStatus'],
-          },
-        },
-        createDefaultConfig()
-      );
-
-      const run = await executeGroundedSearch(config, {
-        titleOverride: `[Standards] ${testCase.title}`,
-      });
-
-      const scored = scoreBenchmarkCase({
-        testCase,
-        run,
-        strictDomainsRequested: strictDomains,
-      });
-      caseResults.push(scored);
-      updateOrchestrationStage(
-        orchId,
-        stageLabel,
-        scored.overallScore >= 70 ? 'completed' : 'failed',
-        `Score ${scored.overallScore}/100 (${scored.transparency.sourcesRetrievedCount} sources)`,
-        scored.durationMs
-      );
-      updateOrchestrationMetrics(orchId, {
-        completedCases: caseResults.length,
-        totalCases: selectedCases.length,
-        sourcesCount: caseResults.reduce((a, c) => a + c.transparency.sourcesRetrievedCount, 0),
-        executedQueriesCount: caseResults.reduce((a, c) => a + c.transparency.executedQueries.length, 0),
-        strippedBlockedCount: caseResults.reduce(
-          (a, c) => a + c.transparency.strippedBlockedSourcesCount,
-          0
-        ),
-      });
-      recordOrchestrationEvent(orchId, {
-        level: scored.overallScore >= 75 ? 'info' : 'warn',
-        stage: stageLabel,
-        message: `Finished ${testCase.id}: ${scored.overallScore}/100`,
       });
     }
   }

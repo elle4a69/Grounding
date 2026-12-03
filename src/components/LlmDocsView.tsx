@@ -11,6 +11,7 @@ import {
 import {
   buildLlmDocSections,
   buildLlmDocumentationMarkdown,
+  buildLlmSystemPromptSnippet,
 } from '../lib/llmDocumentation.ts';
 import type {
   CustomApiServerStatus,
@@ -140,17 +141,20 @@ function renderFormattedDocBlock(markdown: string) {
       continue;
     }
 
-    // Bullet list
-    if (line.startsWith('- ')) {
-      const items: string[] = [];
-      while (i < lines.length && lines[i].startsWith('- ')) {
-        items.push(lines[i].slice(2));
+    // Bullet list (including indented sub-bullets)
+    if (/^\s*-\s/.test(line)) {
+      const items: Array<{ text: string; nested: boolean }> = [];
+      while (i < lines.length && /^\s*-\s/.test(lines[i])) {
+        const nested = /^\s{2,}-\s/.test(lines[i]);
+        items.push({ text: lines[i].replace(/^\s*-\s/, ''), nested });
         i++;
       }
       elements.push(
         <ul key={`ul_${i}`} className="list-disc pl-5 space-y-1.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
           {items.map((item, idx) => (
-            <li key={idx}>{renderInlineCodeAndBold(item)}</li>
+            <li key={idx} className={item.nested ? 'ml-4 list-[circle]' : undefined}>
+              {renderInlineCodeAndBold(item.text)}
+            </li>
           ))}
         </ul>
       );
@@ -221,6 +225,7 @@ export function LlmDocsView({ activeConfig, playbooks }: LlmDocsViewProps) {
   const [selectedSectionId, setSelectedSectionId] = useState<string>('overview');
   const [customApiStatus, setCustomApiStatus] = useState<CustomApiServerStatus | null>(null);
   const [copiedFull, setCopiedFull] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -251,6 +256,7 @@ export function LlmDocsView({ activeConfig, playbooks }: LlmDocsViewProps) {
 
   const sections = useMemo(() => buildLlmDocSections(docContext), [docContext]);
   const fullMarkdown = useMemo(() => buildLlmDocumentationMarkdown(docContext), [docContext]);
+  const llmPromptSnippet = useMemo(() => buildLlmSystemPromptSnippet(appOrigin), [appOrigin]);
   const approxTokens = Math.max(1, Math.ceil(fullMarkdown.length / 4));
 
   const handleCopyFull = async () => {
@@ -258,6 +264,16 @@ export function LlmDocsView({ activeConfig, playbooks }: LlmDocsViewProps) {
       await navigator.clipboard.writeText(fullMarkdown);
       setCopiedFull(true);
       setTimeout(() => setCopiedFull(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCopyPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(llmPromptSnippet);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 1800);
     } catch {
       // ignore
     }
@@ -357,6 +373,16 @@ export function LlmDocsView({ activeConfig, playbooks }: LlmDocsViewProps) {
 
           <button
             type="button"
+            onClick={handleCopyPrompt}
+            title="Copy ready-to-paste LLM system instructions block"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded transition-colors whitespace-nowrap"
+          >
+            {copiedPrompt ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedPrompt ? 'Prompt Copied' : 'Copy LLM Prompt'}
+          </button>
+
+          <button
+            type="button"
             onClick={handleCopyFull}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded transition-colors whitespace-nowrap"
           >
@@ -400,13 +426,19 @@ export function LlmDocsView({ activeConfig, playbooks }: LlmDocsViewProps) {
               Programmatic Access
             </p>
             <p className="leading-relaxed">
-              External LLMs and scripts can fetch this manual directly:
+              External LLMs, MCP clients, and scripts can fetch specs directly:
             </p>
             <code className="block p-2 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[10px] text-slate-700 dark:text-slate-300 break-all">
               GET /api/docs/llm
             </code>
             <code className="block p-2 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[10px] text-slate-700 dark:text-slate-300 break-all">
               GET /api/docs/llm?format=json
+            </code>
+            <code className="block p-2 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[10px] text-slate-700 dark:text-slate-300 break-all">
+              GET /api/openapi.yaml
+            </code>
+            <code className="block p-2 rounded bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[10px] text-slate-700 dark:text-slate-300 break-all">
+              POST /mcp
             </code>
           </div>
         </aside>

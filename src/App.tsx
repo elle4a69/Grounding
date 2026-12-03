@@ -158,11 +158,13 @@ export default function App() {
   const [executingFollowUpId, setExecutingFollowUpId] = useState<string | null>(null);
   const [verifyingSourceIndex, setVerifyingSourceIndex] = useState<number | null>(null);
 
-  // Onboard 20/20 Agent & Live Orchestration Monitor state
+  // Onboard 20/20 Manager (Non-Coding) & Repair Sub-Agent Auto-Heal state
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentTab, setAgentTab] = useState<'monitor' | 'agent'>('monitor');
   const [autoDebrief, setAutoDebrief] = useState(true);
-  const [agentModel, setAgentModel] = useState<ChatModelId>('gemini-4-hydrogen');
+  const [autoHealEnabled, setAutoHealEnabled] = useState(true);
+  const [agentModel, setAgentModel] = useState<ChatModelId>('gemini-4-neon');
+  const [repairSubAgentModel, setRepairSubAgentModel] = useState<ChatModelId>('gemini-4-hydrogen');
   const [agentWebSearch, setAgentWebSearch] = useState(true);
   const [latestDebrief, setLatestDebrief] = useState<AgentDebriefReport | null>(null);
   const [isDebriefing, setIsDebriefing] = useState(false);
@@ -301,11 +303,15 @@ export default function App() {
     void refreshOrchestrationSessions();
   }, [refreshOrchestrationSessions]);
 
-  // Live poll active orchestration sessions while any session is active/paused
+  // Live poll active orchestration sessions while any session is active/paused/auto-healing
   const hasLiveOrchestration = useMemo(
     () =>
       recentSessions.some(
-        (s) => s.status === 'running' || s.status === 'pause_requested' || s.status === 'paused'
+        (s) =>
+          s.status === 'running' ||
+          s.status === 'pause_requested' ||
+          s.status === 'paused' ||
+          s.status === 'auto_healing'
       ),
     [recentSessions]
   );
@@ -415,6 +421,28 @@ export default function App() {
     const resp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}/abort`, {
       method: 'POST',
       headers,
+    });
+    const data = await resp.json();
+    if (resp.ok && data.session) {
+      upsertOrchestrationSession(data.session as OrchestrationSessionView);
+    }
+  };
+
+  const handleUpdateSessionAutoHeal = async (
+    sessionId: string,
+    enabled: boolean,
+    managerModel?: ChatModelId,
+    nextRepairSubAgentModel?: ChatModelId
+  ) => {
+    const headers = await getAuthHeaders();
+    const resp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}/auto-heal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({
+        enabled,
+        ...(managerModel ? { managerModel } : {}),
+        ...(nextRepairSubAgentModel ? { repairSubAgentModel: nextRepairSubAgentModel } : {}),
+      }),
     });
     const data = await resp.json();
     if (resp.ok && data.session) {
@@ -596,7 +624,12 @@ export default function App() {
       const startResp = await fetch('/api/orchestration/search/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({ config: activeCfg }),
+        body: JSON.stringify({
+          config: activeCfg,
+          autoHealEnabled,
+          managerModel: agentModel,
+          repairSubAgentModel,
+        }),
       });
       const startData = await startResp.json();
       if (!startResp.ok) {
@@ -626,6 +659,15 @@ export default function App() {
         const session = pollData.session as OrchestrationSessionView;
         upsertOrchestrationSession(session);
 
+        if (session.status === 'auto_healing') {
+          const sub = session.activeSubAgent;
+          setRunningStatusText(
+            sub
+              ? `Auto-Healing: Manager (${sub.managerModel}) dispatched ${sub.repairModel} (${sub.status})...`
+              : `Auto-Healing: Manager (${session.managerModel}) pausing & dispatching ${session.repairSubAgentModel}...`
+          );
+          continue;
+        }
         if (session.status === 'paused') {
           setRunningStatusText(
             `Paused before ${session.pauseCheckpointStage || session.currentStage} — Patch & click Resume (Go) in Live Monitor`
@@ -1020,17 +1062,25 @@ export default function App() {
             className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
               agentOpen
                 ? 'bg-blue-600 text-white border-blue-600'
-                : activeSession?.status === 'paused'
-                  ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700'
-                  : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                : activeSession?.status === 'auto_healing'
+                  ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 border-indigo-300 dark:border-indigo-700'
+                  : activeSession?.status === 'paused'
+                    ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700'
+                    : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
             }`}
           >
-            <Activity className={`w-3.5 h-3.5 ${hasLiveOrchestration && activeSession?.status !== 'paused' ? 'animate-pulse' : ''}`} />
-            {activeSession?.status === 'paused'
-              ? 'Paused · Agent'
-              : hasLiveOrchestration
-                ? 'Live · Agent'
-                : 'Onboard Agent'}
+            <Activity
+              className={`w-3.5 h-3.5 ${
+                hasLiveOrchestration && activeSession?.status !== 'paused' ? 'animate-pulse' : ''
+              }`}
+            />
+            {activeSession?.status === 'auto_healing'
+              ? 'Auto-Healing · Manager'
+              : activeSession?.status === 'paused'
+                ? 'Paused · Manager'
+                : hasLiveOrchestration
+                  ? 'Live · Manager'
+                  : 'Onboard Manager'}
           </button>
 
           <button
@@ -1130,6 +1180,9 @@ export default function App() {
             <StandardsSuiteView
               activeConsoleConfig={draftConfig}
               getAuthHeaders={getAuthHeaders}
+              autoHealEnabled={autoHealEnabled}
+              managerModel={agentModel}
+              repairSubAgentModel={repairSubAgentModel}
               onOrchestrationStarted={(session) => {
                 upsertOrchestrationSession(session);
                 setActiveSessionId(session.id);
@@ -1211,6 +1264,11 @@ export default function App() {
           getAuthHeaders={getAuthHeaders}
           agentModel={agentModel}
           onChangeAgentModel={setAgentModel}
+          repairSubAgentModel={repairSubAgentModel}
+          onChangeRepairSubAgentModel={setRepairSubAgentModel}
+          autoHealEnabled={autoHealEnabled}
+          onToggleAutoHealDefault={setAutoHealEnabled}
+          onUpdateSessionAutoHeal={handleUpdateSessionAutoHeal}
           enableWebSearch={agentWebSearch}
           onToggleWebSearch={setAgentWebSearch}
         />

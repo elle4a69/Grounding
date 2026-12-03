@@ -56,6 +56,7 @@ import {
   runStandardsBenchmarkSuite,
 } from './src/server/benchmarkSuite.ts';
 import {
+  diagnoseAndProposeLiveHealPatch,
   runOnboardAgentAsk,
   runOnboardAgentDebrief,
 } from './src/server/onboardAgent.ts';
@@ -69,7 +70,9 @@ import {
   OrchestrationAbortedError,
   patchOrchestrationSession,
   pauseOrchestrationSession,
+  registerAutoHealPlanner,
   resumeOrchestrationSession,
+  setOrchestrationAutoHeal,
   updateOrchestrationStage,
 } from './src/server/orchestrationMonitor.ts';
 import {
@@ -108,6 +111,8 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
+  registerAutoHealPlanner(diagnoseAndProposeLiveHealPatch);
+
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
@@ -1433,10 +1438,29 @@ async function startServer() {
           ? `${config.toolName}: ${interpolatePrompt(config.prompt, config.variables || {}).slice(0, 52)}`
           : interpolatePrompt(config.prompt, config.variables || {}).slice(0, 72);
 
+      const autoHealEnabled =
+        typeof req.body?.autoHealEnabled === 'boolean' ? req.body.autoHealEnabled : true;
+      const maxAutoHealAttempts =
+        typeof req.body?.maxAutoHealAttempts === 'number'
+          ? req.body.maxAutoHealAttempts
+          : undefined;
+      const managerModel = VALID_ANALYSIS_MODELS.includes(req.body?.managerModel as ChatModelId)
+        ? (req.body.managerModel as ChatModelId)
+        : 'gemini-4-neon';
+      const repairSubAgentModel = VALID_ANALYSIS_MODELS.includes(
+        req.body?.repairSubAgentModel as ChatModelId
+      )
+        ? (req.body.repairSubAgentModel as ChatModelId)
+        : 'gemini-4-hydrogen';
+
       const session = createOrchestrationSession({
         kind: 'search_run',
         title: resolvedTitle,
         initialConfig: config,
+        autoHealEnabled,
+        maxAutoHealAttempts,
+        managerModel,
+        repairSubAgentModel,
         stages: [
           'Stage 1 — Grounded Retrieval',
           'Stage 2 — Extraction, Audit & Discovery',
@@ -1514,6 +1538,19 @@ async function startServer() {
       const strictDomains = typeof body.strictDomains === 'boolean' ? body.strictDomains : true;
       const label = typeof body.label === 'string' ? body.label.trim().slice(0, 80) : undefined;
 
+      const autoHealEnabled =
+        typeof body.autoHealEnabled === 'boolean' ? body.autoHealEnabled : true;
+      const maxAutoHealAttempts =
+        typeof body.maxAutoHealAttempts === 'number' ? body.maxAutoHealAttempts : undefined;
+      const managerModel = VALID_ANALYSIS_MODELS.includes(body.managerModel as ChatModelId)
+        ? (body.managerModel as ChatModelId)
+        : 'gemini-4-neon';
+      const repairSubAgentModel = VALID_ANALYSIS_MODELS.includes(
+        body.repairSubAgentModel as ChatModelId
+      )
+        ? (body.repairSubAgentModel as ChatModelId)
+        : 'gemini-4-hydrogen';
+
       const session = createOrchestrationSession({
         kind: 'benchmark_suite',
         title: `${suite.name}${label ? ` — ${label}` : ''}`,
@@ -1524,6 +1561,10 @@ async function startServer() {
           searchDepth,
           strictDomains,
         },
+        autoHealEnabled,
+        maxAutoHealAttempts,
+        managerModel,
+        repairSubAgentModel,
         stages: selectedCases.map((c, idx) => `Case ${idx + 1}/${selectedCases.length}: ${c.title}`),
         totalCases: selectedCases.length,
       });
@@ -1608,6 +1649,28 @@ async function startServer() {
   app.post('/api/orchestration/:id/resume', optionalAuth, (req: AuthRequest, res) => {
     const id = String(req.params.id || '').trim();
     const session = resumeOrchestrationSession(id);
+    if (!session) return res.status(404).json({ error: 'Orchestration session not found.' });
+    res.json({ session });
+  });
+
+  app.post('/api/orchestration/:id/auto-heal', optionalAuth, (req: AuthRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+    const enabled = typeof body.enabled === 'boolean' ? body.enabled : true;
+    const maxAttempts = typeof body.maxAttempts === 'number' ? body.maxAttempts : undefined;
+    const managerModel = VALID_ANALYSIS_MODELS.includes(body.managerModel as ChatModelId)
+      ? (body.managerModel as ChatModelId)
+      : undefined;
+    const repairSubAgentModel = VALID_ANALYSIS_MODELS.includes(
+      body.repairSubAgentModel as ChatModelId
+    )
+      ? (body.repairSubAgentModel as ChatModelId)
+      : undefined;
+    const session = setOrchestrationAutoHeal(id, enabled, {
+      maxAttempts,
+      managerModel,
+      repairSubAgentModel,
+    });
     if (!session) return res.status(404).json({ error: 'Orchestration session not found.' });
     res.json({ session });
   });

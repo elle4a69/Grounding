@@ -62,15 +62,32 @@ interface OnboardAgentDrawerProps {
   getAuthHeaders: () => Promise<Record<string, string>>;
   agentModel: ChatModelId;
   onChangeAgentModel: (m: ChatModelId) => void;
+  repairSubAgentModel: ChatModelId;
+  onChangeRepairSubAgentModel: (m: ChatModelId) => void;
+  autoHealEnabled: boolean;
+  onToggleAutoHealDefault: (next: boolean) => void;
+  onUpdateSessionAutoHeal: (
+    sessionId: string,
+    enabled: boolean,
+    managerModel?: ChatModelId,
+    repairSubAgentModel?: ChatModelId
+  ) => Promise<void>;
   enableWebSearch: boolean;
   onToggleWebSearch: (next: boolean) => void;
 }
 
-const AGENT_MODELS: Array<{ id: ChatModelId; label: string }> = [
-  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Default)' },
+const MANAGER_MODELS: Array<{ id: ChatModelId; label: string }> = [
+  { id: 'gemini-4-neon', label: 'gemini-4-neon (Manager · Default)' },
+  { id: 'gemini-4-carbon', label: 'gemini-4-carbon (Deep Oversight)' },
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Balanced)' },
   { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite (Fast)' },
-  { id: 'gemini-4-neon', label: 'gemini-4-neon (Pro)' },
-  { id: 'gemini-4-carbon', label: 'gemini-4-carbon (Deep)' },
+];
+
+const REPAIR_SUB_AGENT_MODELS: Array<{ id: ChatModelId; label: string }> = [
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Repair · Default)' },
+  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite (Fast Repair)' },
+  { id: 'gemini-4-neon', label: 'gemini-4-neon (Pro Repair)' },
+  { id: 'gemini-4-carbon', label: 'gemini-4-carbon (Deep Repair)' },
 ];
 
 const AGENT_SESSION_ID = 'onboard-agent-primary';
@@ -122,6 +139,11 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
   getAuthHeaders,
   agentModel,
   onChangeAgentModel,
+  repairSubAgentModel,
+  onChangeRepairSubAgentModel,
+  autoHealEnabled,
+  onToggleAutoHealDefault,
+  onUpdateSessionAutoHeal,
   enableWebSearch,
   onToggleWebSearch,
 }) => {
@@ -226,6 +248,21 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
     (activeSession.status === 'running' ||
       activeSession.status === 'pause_requested' ||
       activeSession.status === 'paused');
+
+  const isSessionActive =
+    activeSession &&
+    (activeSession.status === 'running' ||
+      activeSession.status === 'pause_requested' ||
+      activeSession.status === 'paused' ||
+      activeSession.status === 'auto_healing');
+
+  const effectiveAutoHealEnabled = isSessionActive
+    ? activeSession.autoHealEnabled
+    : autoHealEnabled;
+  const effectiveManagerModel = isSessionActive ? activeSession.managerModel : agentModel;
+  const effectiveRepairModel = isSessionActive
+    ? activeSession.repairSubAgentModel
+    : repairSubAgentModel;
 
   const handleAskQuestion = async (overrideText?: string) => {
     const trimmed = (overrideText ?? question).trim();
@@ -439,23 +476,23 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-slate-950 dark:text-white truncate">
-              Onboard Agent &amp; Live Monitor
+              Onboard Manager &amp; Live Monitor
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              20/20 system vision · Docs &amp; Prompts · Live Google Search
+              Non-coding oversight ({effectiveManagerModel}) · Sub-Agents ({effectiveRepairModel})
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close Onboard Agent"
+            aria-label="Close Onboard Manager"
             className="p-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white rounded transition-colors shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Segmented Control: Live Monitor vs Agent & Debrief */}
+        {/* Segmented Control: Live Monitor vs Manager Debrief & Ask */}
         <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-md">
           <button
             type="button"
@@ -471,9 +508,16 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
             {activeSession &&
               (activeSession.status === 'running' ||
                 activeSession.status === 'paused' ||
-                activeSession.status === 'pause_requested') && (
-                <span className="font-mono text-[10px] text-blue-600 dark:text-blue-400">
-                  ({activeSession.status === 'paused' ? 'Paused' : `${activeSession.progressPercent}%`})
+                activeSession.status === 'pause_requested' ||
+                activeSession.status === 'auto_healing') && (
+                <span className="font-mono text-[10px] tabular-nums text-blue-600 dark:text-blue-400">
+                  (
+                  {activeSession.status === 'auto_healing'
+                    ? 'Auto-Healing'
+                    : activeSession.status === 'paused'
+                    ? 'Paused'
+                    : `${activeSession.progressPercent}%`}
+                  )
                 </span>
               )}
           </button>
@@ -497,6 +541,91 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
       {/* ================================================================= */}
       {activeTab === 'monitor' && (
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {/* Autonomous Manager -> Repair Sub-Agent Policy Bar */}
+          <div className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={effectiveAutoHealEnabled}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    onToggleAutoHealDefault(next);
+                    if (isSessionActive && activeSession) {
+                      void onUpdateSessionAutoHeal(
+                        activeSession.id,
+                        next,
+                        effectiveManagerModel,
+                        effectiveRepairModel
+                      );
+                    }
+                  }}
+                  className="rounded border-slate-300 dark:border-slate-700 text-blue-600"
+                />
+                Autonomous Auto-Heal
+              </label>
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {effectiveAutoHealEnabled ? 'Pause -> Dispatch -> Go' : 'Manual Only'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] uppercase tracking-wider font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                  Manager (Non-Coding)
+                </label>
+                <select
+                  value={effectiveManagerModel}
+                  onChange={(e) => {
+                    const next = e.target.value as ChatModelId;
+                    onChangeAgentModel(next);
+                    if (isSessionActive && activeSession) {
+                      void onUpdateSessionAutoHeal(
+                        activeSession.id,
+                        effectiveAutoHealEnabled,
+                        next,
+                        effectiveRepairModel
+                      );
+                    }
+                  }}
+                  className="w-full px-2 py-1 text-[11px] font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100"
+                >
+                  {MANAGER_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase tracking-wider font-medium text-slate-500 dark:text-slate-400 mb-0.5">
+                  Repair Sub-Agent
+                </label>
+                <select
+                  value={effectiveRepairModel}
+                  onChange={(e) => {
+                    const next = e.target.value as ChatModelId;
+                    onChangeRepairSubAgentModel(next);
+                    if (isSessionActive && activeSession) {
+                      void onUpdateSessionAutoHeal(
+                        activeSession.id,
+                        effectiveAutoHealEnabled,
+                        effectiveManagerModel,
+                        next
+                      );
+                    }
+                  }}
+                  className="w-full px-2 py-1 text-[11px] font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100"
+                >
+                  {REPAIR_SUB_AGENT_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
           {/* Session Picker */}
           {recentSessions.length > 0 && (
             <div className="space-y-1">
@@ -527,7 +656,7 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                 No active orchestration yet
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                Start any Search Run or Standards Benchmark Suite to watch stages live, pause cleanly at stage boundaries, apply hot-patches in flight, and hit Go to resume.
+                Start any Search Run or Standards Benchmark Suite. The non-coding Manager monitors live, auto-pauses on failures, dispatches Hydrogen Repair Sub-Agents to apply runtime patches, and resumes cleanly.
               </p>
               <button
                 type="button"
@@ -551,7 +680,9 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                       {activeSession.title}
                     </p>
                     <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
-                      {activeSession.status === 'paused'
+                      {activeSession.status === 'auto_healing'
+                        ? `Auto-Healing (${activeSession.managerModel} -> ${activeSession.repairSubAgentModel}) at ${activeSession.pauseCheckpointStage || activeSession.currentStage}`
+                        : activeSession.status === 'paused'
                         ? `Paused before ${activeSession.pauseCheckpointStage || activeSession.currentStage}`
                         : activeSession.status === 'pause_requested'
                         ? `Pausing after ${activeSession.currentStage}...`
@@ -560,7 +691,9 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                   </div>
                   <span
                     className={`text-xs font-semibold shrink-0 ${
-                      activeSession.status === 'paused' || activeSession.status === 'pause_requested'
+                      activeSession.status === 'auto_healing'
+                        ? 'text-indigo-700 dark:text-indigo-400'
+                        : activeSession.status === 'paused' || activeSession.status === 'pause_requested'
                         ? 'text-amber-700 dark:text-amber-400'
                         : activeSession.status === 'completed'
                         ? 'text-emerald-700 dark:text-emerald-400'
@@ -569,7 +702,9 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                         : 'text-blue-700 dark:text-blue-400'
                     }`}
                   >
-                    {activeSession.status === 'pause_requested'
+                    {activeSession.status === 'auto_healing'
+                      ? 'Auto-Healing'
+                      : activeSession.status === 'pause_requested'
                       ? 'Pausing...'
                       : activeSession.status.charAt(0).toUpperCase() + activeSession.status.slice(1)}
                   </span>
@@ -580,7 +715,9 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                   <div className="h-1.5 w-full bg-slate-100 dark:bg-slate-800 rounded overflow-hidden">
                     <div
                       className={`h-full transition-all duration-300 ${
-                        activeSession.status === 'paused'
+                        activeSession.status === 'auto_healing'
+                          ? 'bg-indigo-600 animate-pulse'
+                          : activeSession.status === 'paused'
                           ? 'bg-amber-500'
                           : activeSession.status === 'failed' || activeSession.status === 'aborted'
                           ? 'bg-rose-500'
@@ -598,6 +735,9 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                       {activeSession.liveMetrics.sourcesCount} src
                       {activeSession.liveMetrics.totalCases
                         ? ` · ${activeSession.liveMetrics.completedCases || 0}/${activeSession.liveMetrics.totalCases} cases`
+                        : ''}
+                      {activeSession.autoHealAttempts > 0
+                        ? ` · ${activeSession.autoHealAttempts}/${activeSession.maxAutoHealAttempts} heals`
                         : ''}
                     </span>
                     <span>{activeSession.progressPercent}%</span>
@@ -645,7 +785,7 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                     </button>
                   )}
 
-                  {isSessionLiveMutable && (
+                  {isSessionActive && (
                     <button
                       type="button"
                       disabled={busySessionAction !== null}
@@ -677,7 +817,7 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded transition-colors whitespace-nowrap ml-auto"
                   >
                     <Compass className="w-3.5 h-3.5" />
-                    Ask Agent
+                    Ask Manager
                   </button>
                 </div>
 
@@ -687,6 +827,33 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                   </p>
                 )}
               </div>
+
+              {/* Active Repair Sub-Agent Dispatch Panel */}
+              {activeSession.activeSubAgent && (
+                <div className="p-3.5 rounded border border-indigo-300 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600 dark:text-indigo-400" />
+                      Active Repair Dispatch
+                    </span>
+                    <span className="text-[11px] font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                      {activeSession.activeSubAgent.status === 'briefing'
+                        ? 'Manager Briefing'
+                        : activeSession.activeSubAgent.status === 'verifying'
+                        ? 'Manager Verifying'
+                        : 'Sub-Agent Repairing'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-mono text-indigo-800 dark:text-indigo-300">
+                    Manager: {activeSession.activeSubAgent.managerModel} (Non-Coding) -&gt; Sub-Agent{' '}
+                    {activeSession.activeSubAgent.id} ({activeSession.activeSubAgent.repairModel})
+                  </p>
+                  <p className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+                    <span className="font-semibold">Work Order:</span>{' '}
+                    {activeSession.activeSubAgent.workOrder}
+                  </p>
+                </div>
+              )}
 
               {/* On-The-Fly Maintenance / Hot-Patch Panel (Available while Paused or Running) */}
               {isSessionLiveMutable && (
@@ -953,6 +1120,74 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                 </div>
               </div>
 
+              {/* Autonomous Manager -> Sub-Agent Auto-Heal Interventions */}
+              {activeSession.autoHealHistory && activeSession.autoHealHistory.length > 0 && (
+                <div className="space-y-1.5">
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Auto-Heal Interventions ({activeSession.autoHealHistory.length})
+                  </h3>
+                  <div className="space-y-2">
+                    {activeSession.autoHealHistory.map((h) => (
+                      <div
+                        key={h.id}
+                        className="p-3 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-1.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">
+                            Heal #{h.attempt} · {h.stage}
+                          </span>
+                          <span
+                            className={`font-mono tabular-nums font-semibold shrink-0 ${
+                              h.outcome === 'healed_and_resumed'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : h.outcome === 'aborted'
+                                ? 'text-rose-700 dark:text-rose-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {h.outcome === 'healed_and_resumed'
+                              ? 'Healed & Resumed'
+                              : h.outcome === 'budget_exhausted'
+                              ? 'Budget Exhausted'
+                              : h.outcome === 'aborted'
+                              ? 'Aborted'
+                              : 'No Safe Patch'}{' '}
+                            · {formatElapsed(h.durationMs)}
+                          </span>
+                        </div>
+                        <p className="font-mono text-indigo-700 dark:text-indigo-400">
+                          Manager: {h.managerModel} -&gt; Sub-Agent {h.subAgentId} ({h.repairModel})
+                        </p>
+                        <p className="text-slate-600 dark:text-slate-400">
+                          <span className="font-semibold text-slate-700 dark:text-slate-300">
+                            Incident:
+                          </span>{' '}
+                          {h.issueSummary}
+                        </p>
+                        <p className="text-slate-700 dark:text-slate-300 leading-snug">
+                          <span className="font-semibold">Manager Work Order:</span>{' '}
+                          {h.managerWorkOrder}
+                        </p>
+                        <p className="text-slate-700 dark:text-slate-300 leading-snug">
+                          <span className="font-semibold">Sub-Agent Repair:</span>{' '}
+                          {h.subAgentReport}
+                          {h.patchKeys.length > 0 ? (
+                            <span className="font-mono text-blue-700 dark:text-blue-400">
+                              {' '}
+                              [{h.patchKeys.join(', ')}]
+                            </span>
+                          ) : null}
+                        </p>
+                        <p className="text-emerald-700 dark:text-emerald-400 leading-snug">
+                          <span className="font-semibold">Manager Sign-Off:</span>{' '}
+                          {h.managerSignOff}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Applied Patches Audit Trail */}
               {activeSession.appliedPatches.length > 0 && (
                 <div className="space-y-1.5">
@@ -996,6 +1231,8 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                             className={
                               ev.level === 'error'
                                 ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                : ev.level === 'heal'
+                                ? 'text-indigo-600 dark:text-indigo-400 font-semibold'
                                 : ev.level === 'checkpoint'
                                 ? 'text-amber-600 dark:text-amber-400 font-semibold'
                                 : ev.level === 'patch'
@@ -1003,7 +1240,7 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                                 : 'text-slate-500 dark:text-slate-400'
                             }
                           >
-                            {ev.stage}
+                            {ev.level === 'heal' ? `Auto-Heal · ${ev.stage}` : ev.stage}
                           </span>
                           <span className="tabular-nums">
                             {new Date(ev.timestamp).toLocaleTimeString([], {
@@ -1016,6 +1253,11 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
                         <p className="text-slate-700 dark:text-slate-300 leading-snug">
                           {ev.message}
                         </p>
+                        {ev.detail && (
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+                            {ev.detail}
+                          </p>
+                        )}
                       </div>
                     ))}
                 </div>
@@ -1036,10 +1278,10 @@ export const OnboardAgentDrawer: React.FC<OnboardAgentDrawerProps> = ({
               <select
                 value={agentModel}
                 onChange={(e) => onChangeAgentModel(e.target.value as ChatModelId)}
-                aria-label="Onboard Agent Model"
+                aria-label="Onboard Manager Model"
                 className="flex-1 min-w-0 px-2 py-1 text-[11px] font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100"
               >
-                {AGENT_MODELS.map((m) => (
+                {MANAGER_MODELS.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
                   </option>

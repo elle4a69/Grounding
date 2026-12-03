@@ -13,7 +13,9 @@ import {
 } from '../lib/aglc4Resolver.ts';
 import {
   checkpointOrchestration,
+  OrchestrationAbortedError,
   recordOrchestrationEvent,
+  triggerAutonomousAutoHeal,
   updateOrchestrationMetrics,
   updateOrchestrationStage,
 } from './orchestrationMonitor.ts';
@@ -1447,9 +1449,11 @@ export async function executeGroundedSearch(
     parentRunId?: string | null;
     titleOverride?: string;
     orchestrationSessionId?: string;
+    autoHealDepth?: number;
   }
 ): Promise<SearchRunRecord> {
   const orchId = options?.orchestrationSessionId;
+  const autoHealDepth = options?.autoHealDepth || 0;
   const preStage1Patch = await checkpointOrchestration(orchId, 'Stage 1 — Grounded Retrieval');
   let config = mergeSearchRunConfig(
     preStage1Patch ? { ...rawConfig, ...preStage1Patch } : rawConfig
@@ -1458,7 +1462,7 @@ export async function executeGroundedSearch(
   recordOrchestrationEvent(orchId, {
     level: 'info',
     stage: 'Stage 1 — Grounded Retrieval',
-    message: `Executing ${config.searchDepth === 'fanout' ? '3x Fan-Out' : 'Single'} retrieval on ${config.model}${config.strictDomains ? ' (strictDomains ON)' : ''}`,
+    message: `Executing ${config.searchDepth === 'fanout' ? '3x Fan-Out' : 'Single'} retrieval on ${config.model}${config.strictDomains ? ' (strictDomains ON)' : ''}${autoHealDepth > 0 ? ` [Auto-Heal Retry #${autoHealDepth}]` : ''}`,
   });
 
   const ai = getGeminiClient();
@@ -1493,6 +1497,7 @@ export async function executeGroundedSearch(
       config.customApi.tools.length > 0
   );
 
+  try {
   if (useCustomApiTools && config.customApi) {
     const stage1Start = Date.now();
     const directivePrompt = buildSearchDirectives(config, resolvedPrompt);
@@ -1869,6 +1874,33 @@ Objective: ${resolvedPrompt}${strictFanoutInstruction}`,
       sourcesRetrievedCount: sources.length,
     });
   }
+  } catch (stage1Err: any) {
+    if (stage1Err instanceof OrchestrationAbortedError) {
+      throw stage1Err;
+    }
+    const errMsg = stage1Err?.message || String(stage1Err || 'Stage 1 execution error');
+    if (orchId && autoHealDepth < 2) {
+      const heal = await triggerAutonomousAutoHeal(orchId, {
+        stage: 'Stage 1 — Grounded Retrieval',
+        issueCode: 'stage1_runtime_error',
+        issueSummary: `Stage 1 threw an error: ${errMsg.slice(0, 180)}`,
+        errorDetail: errMsg,
+        telemetry: {
+          model: config.model,
+          searchDepth: config.searchDepth,
+          thinkingLevel: config.thinkingLevel,
+          schemaStrategy: config.schemaStrategy,
+        },
+      });
+      if (heal.healed && heal.patchedConfig) {
+        return executeGroundedSearch(
+          mergeSearchRunConfig({ ...config, ...heal.patchedConfig }),
+          { ...options, autoHealDepth: autoHealDepth + 1 }
+        );
+      }
+    }
+    throw stage1Err;
+  }
 
   // Enforce hard domain stripping when strictDomains=true BEFORE Grounding Integrity & Stage 2
   let strippedBlockedSourcesCount = 0;
@@ -1896,6 +1928,36 @@ Objective: ${resolvedPrompt}${strictFanoutInstruction}`,
   if (config.strictDomains) {
     groundingIntegrity.strictDomainsApplied = true;
     groundingIntegrity.strippedBlockedSourcesCount = strippedBlockedSourcesCount;
+  }
+
+  // Autonomous Auto-Heal on Stage 1 Zero Grounded Sources (pause -> diagnose -> patch -> resume & retry Stage 1)
+  if (
+    orchId &&
+    autoHealDepth < 2 &&
+    groundingIntegrity.status === 'grounding_failed'
+  ) {
+    const heal = await triggerAutonomousAutoHeal(orchId, {
+      stage: 'Stage 1 — Grounded Retrieval',
+      issueCode: 'stage1_zero_sources',
+      issueSummary:
+        groundingIntegrity.failureReason ||
+        'Stage 1 returned 0 grounded sources; pausing to broaden retrieval parameters.',
+      telemetry: {
+        executedQueries,
+        allowedDomains: config.allowedDomains,
+        blockedDomains: config.blockedDomains,
+        strictDomains: config.strictDomains,
+        recencyWindow: config.recencyWindow,
+        searchDepth: config.searchDepth,
+        model: config.model,
+      },
+    });
+    if (heal.healed && heal.patchedConfig) {
+      return executeGroundedSearch(
+        mergeSearchRunConfig({ ...config, ...heal.patchedConfig }),
+        { ...options, autoHealDepth: autoHealDepth + 1 }
+      );
+    }
   }
 
   let structuredOutput: unknown = null;
@@ -1968,6 +2030,36 @@ Objective: ${resolvedPrompt}${strictFanoutInstruction}`,
       strippedBlockedCount: groundingIntegrity.strippedBlockedSourcesCount || 0,
     });
 
+    // Autonomous Auto-Heal for Blocked-Domain Leakage before Stage 2 runs
+    const blockedLeaked = sources.filter((s) => s.filterStatus === 'blocked');
+    if (orchId && blockedLeaked.length > 0 && !config.strictDomains) {
+      const leakHeal = await triggerAutonomousAutoHeal(orchId, {
+        stage: 'Stage 2 — Extraction, Audit & Discovery',
+        issueCode: 'blocked_domain_leak',
+        issueSummary: `${blockedLeaked.length} blocked-domain source(s) leaked into Stage 1 because strictDomains was disabled.`,
+        telemetry: {
+          blockedLeakedCount: blockedLeaked.length,
+          leakedDomains: blockedLeaked.map((s) => s.domain),
+          blockedDomains: config.blockedDomains,
+        },
+      });
+      if (leakHeal.healed && leakHeal.patchedConfig) {
+        config = mergeSearchRunConfig({ ...config, ...leakHeal.patchedConfig });
+        if (config.strictDomains) {
+          const filtered = applyStrictDomainFilter(sources, claimMappings, config);
+          sources = filtered.sources;
+          claimMappings = filtered.claimMappings;
+          strippedBlockedSourcesCount += filtered.strippedBlockedSourcesCount;
+          groundingIntegrity.strictDomainsApplied = true;
+          groundingIntegrity.strippedBlockedSourcesCount = strippedBlockedSourcesCount;
+          updateOrchestrationMetrics(orchId, {
+            sourcesCount: sources.length,
+            strippedBlockedCount: strippedBlockedSourcesCount,
+          });
+        }
+      }
+    }
+
     // Safe checkpoint between Stage 1 (Retrieval) and Stage 2 (Extraction / Audit / Discovery / Follow-Ups)
     const preStage2Patch = await checkpointOrchestration(
       orchId,
@@ -1992,14 +2084,51 @@ Objective: ${resolvedPrompt}${strictFanoutInstruction}`,
     }
 
     updateOrchestrationStage(orchId, 'Stage 2 — Extraction, Audit & Discovery', 'running');
-    const analysis = await runPostAnalysisStage({
-      config,
-      resolvedPrompt,
-      groundedAnswerText,
-      executedQueries,
-      sources,
-      existingStructuredOutput: nativeStructuredOutput,
-    });
+    let analysis: Awaited<ReturnType<typeof runPostAnalysisStage>>;
+    try {
+      analysis = await runPostAnalysisStage({
+        config,
+        resolvedPrompt,
+        groundedAnswerText,
+        executedQueries,
+        sources,
+        existingStructuredOutput: nativeStructuredOutput,
+      });
+    } catch (stage2Err: any) {
+      if (stage2Err instanceof OrchestrationAbortedError) {
+        throw stage2Err;
+      }
+      const errMsg = stage2Err?.message || String(stage2Err || 'Stage 2 post-analysis error');
+      if (orchId) {
+        const s2Heal = await triggerAutonomousAutoHeal(orchId, {
+          stage: 'Stage 2 — Extraction, Audit & Discovery',
+          issueCode: 'stage2_runtime_error',
+          issueSummary: `Stage 2 post-analysis failed: ${errMsg.slice(0, 180)}`,
+          errorDetail: errMsg,
+          telemetry: {
+            extractionModel: config.extractionModel,
+            auditingModel: config.auditingModel,
+            schemaStrategy: config.schemaStrategy,
+          },
+        });
+        if (s2Heal.healed && s2Heal.patchedConfig) {
+          config = mergeSearchRunConfig({ ...config, ...s2Heal.patchedConfig });
+          analysis = await runPostAnalysisStage({
+            config,
+            resolvedPrompt,
+            groundedAnswerText,
+            executedQueries,
+            sources,
+            existingStructuredOutput: nativeStructuredOutput,
+          });
+        } else {
+          throw stage2Err;
+        }
+      } else {
+        throw stage2Err;
+      }
+    }
+
     rawApiCalls.push(...analysis.rawApiCalls);
     stageMetrics.push(...analysis.stageMetrics);
     structuredOutput = analysis.structuredOutput;
