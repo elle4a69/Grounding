@@ -1,0 +1,425 @@
+export type AnalysisModelId =
+  | 'gemini-4-hydrogen'
+  | 'gemini-4-neon'
+  | 'gemini-4-carbon'
+  | 'gemini-3.1-flash-lite';
+
+export type SearchModelId =
+  | AnalysisModelId
+  | 'deep-research-preview-04-2026';
+
+export type ChatModelId = AnalysisModelId;
+
+export type ThinkingLevelChoice = 'auto' | 'LOW' | 'MEDIUM' | 'HIGH' | 'XHIGH';
+export type SchemaStrategy = 'two-stage' | 'native';
+export type SearchDepthMode = 'single' | 'fanout';
+export type RecencyWindow = 'any' | '24h' | '7d' | '30d' | '1y';
+export type ToolResponseMode = 'compact' | 'full';
+export type CustomApiAuthMode = 'env' | 'x-api-key' | 'bearer' | 'both';
+
+export interface PipelineStageToggles {
+  structuredExtraction: boolean;
+  epistemicAudit: boolean;
+  terminologyDiscovery: boolean;
+  followUpGeneration: boolean;
+}
+
+export interface SchemaFieldDef {
+  id: string;
+  name: string;
+  type: 'string' | 'number' | 'boolean' | 'array' | 'object';
+  description: string;
+  required: boolean;
+}
+
+export interface CustomApiToolParam {
+  name: string;
+  type: 'string' | 'number' | 'boolean' | 'array';
+  description: string;
+  required: boolean;
+  enumValues?: string[];
+}
+
+export interface CustomApiToolDef {
+  id: string;
+  name: string;
+  description: string;
+  method: 'GET' | 'POST';
+  path: string;
+  parameters: CustomApiToolParam[];
+}
+
+export interface CustomApiAdapterConfig {
+  enabled: boolean;
+  executionMode: 'dry-run' | 'live';
+  authMode?: CustomApiAuthMode;
+  timeoutMs?: number;
+  maxPayloadChars?: number;
+  queryGrammarNotes: string;
+  maxToolRounds: number;
+  tools: CustomApiToolDef[];
+}
+
+export interface CustomApiServerStatus {
+  configured: boolean;
+  host: string | null;
+  basePath?: string | null;
+  hasApiKey: boolean;
+  keyLength?: number;
+  keyPrefix?: string | null;
+  authHeader: string;
+  authPrefix?: string;
+  effectiveAuthScheme?: string;
+  defaultTimeoutMs?: number;
+  validationError?: string;
+}
+
+export interface CustomToolCallTrace {
+  round: number;
+  toolName: string;
+  callId?: string;
+  args: Record<string, unknown>;
+  executionMode: 'dry-run' | 'live';
+  resolvedMethod: 'GET' | 'POST';
+  resolvedPath: string;
+  httpStatus?: number;
+  durationMs: number;
+  responsePreview: unknown;
+  error?: string;
+  failureKind?: 'auth_error' | 'transport_error' | 'config_error' | 'http_error';
+}
+
+export interface SearchRunConfig {
+  toolName: string;
+  toolDescription: string;
+  prompt: string;
+  variables: Record<string, string>;
+  systemInstruction: string;
+  model: SearchModelId;
+  extractionModel?: AnalysisModelId;
+  auditingModel?: AnalysisModelId;
+  stages?: PipelineStageToggles;
+  searchDepth: SearchDepthMode;
+  schemaStrategy: SchemaStrategy;
+  enableGoogleSearch: boolean;
+  enableUrlContext: boolean;
+  seedUrls: string[];
+  thinkingLevel: ThinkingLevelChoice;
+  seed?: number | null;
+  recencyWindow: RecencyWindow;
+  allowedDomains: string[];
+  blockedDomains: string[];
+  strictDomains?: boolean;
+  strictCitations: boolean;
+  rubricCriteria: string[];
+  responseSchema: Record<string, unknown>;
+  customApi?: CustomApiAdapterConfig;
+}
+
+export interface RawApiCallEnvelope {
+  stage: string;
+  model: string;
+  durationMs: number;
+  request: unknown;
+  response: unknown;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  };
+}
+
+export interface UrlVerificationResult {
+  status: 'supported' | 'partially_supported' | 'unverified' | 'error';
+  verdict: string;
+  excerpt: string;
+  checkedAt: string;
+  rawRequest?: unknown;
+  rawResponse?: unknown;
+}
+
+export interface GroundedSourceItem {
+  index: number;
+  uri: string;
+  title: string;
+  domain: string;
+  filterStatus: 'allowed' | 'blocked' | 'neutral';
+  supportCount: number;
+  leg?: string;
+  urlVerification?: UrlVerificationResult;
+}
+
+export interface ClaimCitationMapping {
+  index: number;
+  claimText: string;
+  startIndex: number;
+  endIndex: number;
+  sourceIndices: number[];
+  confidenceScores: number[];
+  groundingStatus: 'grounded' | 'ungrounded' | 'url_verified';
+}
+
+export interface EpistemicReport {
+  confidence: 'high' | 'medium' | 'low';
+  confidenceRationale: string;
+  coverageGaps: string[];
+  conflicts: Array<{
+    topic: string;
+    sourceA: string;
+    sourceB: string;
+    summary: string;
+  }>;
+  dataFreshness: {
+    newestDate: string;
+    oldestDate: string;
+    summary: string;
+  };
+}
+
+export interface RubricAuditItem {
+  criterion: string;
+  status: 'pass' | 'partial' | 'fail';
+  note: string;
+}
+
+export interface DiscoveryReport {
+  terminology: Array<{
+    term: string;
+    category: string;
+    definition: string;
+    sourceRef: string;
+  }>;
+  concepts: Array<{
+    name: string;
+    summary: string;
+    relevance: string;
+  }>;
+  references: Array<{
+    title: string;
+    identifier: string;
+    context: string;
+  }>;
+}
+
+export interface RecommendedSearchItem {
+  id: string;
+  query: string;
+  category: 'narrowing' | 'broadening' | 'adversarial' | 'terminology_pivot';
+  rationale: string;
+  gapAddressed: string;
+  targetDomains: string[];
+  toolPayload: {
+    query: string;
+    depth: SearchDepthMode;
+    recencyWindow: RecencyWindow;
+    requiredDomains: string[];
+  };
+  childRunId?: string;
+}
+
+export type GroundingIntegrityStatus =
+  | 'grounded'
+  | 'grounding_failed'
+  | 'custom_api_failed'
+  | 'ungrounded_mode'
+  | 'dry_run';
+
+export interface ResolvedCitationRecord {
+  kind: 'neutral_case' | 'reported_case' | 'legislation';
+  raw: string;
+  normalized: string;
+  year?: string;
+  courtOrSeries?: string;
+  numberOrPage?: string;
+  statuteTitle?: string;
+  jurisdiction?: string;
+  pinpoint?: string;
+  precedingCaseHint?: string;
+  resolved: boolean;
+  isOfficialDomain: boolean;
+  isGovAu: boolean;
+  isJadeIo: boolean;
+  matchScore: number;
+  matchReason?: string;
+  source?: {
+    index: number;
+    title: string;
+    domain: string;
+    uri: string;
+  };
+}
+
+export interface LegalDiscoveryPayload {
+  legalTerms: string[];
+  searchPhrases: string[];
+  searchCombinations: string[];
+  alternativeTerminology: string[];
+  jurisdictions: string[];
+  legislation: Array<{
+    act: string;
+    sections: string[];
+  }>;
+  doctrines: string[];
+  leadingAuthorities: Array<{
+    caseName: string;
+    neutralCitation: string;
+  }>;
+  factuallyRelevantQueries: string[];
+  commentary: string[];
+  coverageGaps: string[];
+  nextToolCalls: CompactLlmEnvelope['nextToolCalls'];
+}
+
+export interface GroundingIntegrityReport {
+  status: GroundingIntegrityStatus;
+  groundingRequired: boolean;
+  sourcesRetrieved: number;
+  executedQueriesCount: number;
+  customApiCallsAttempted: number;
+  customApiCallsSucceeded: number;
+  customApiCallsFailed: number;
+  strictDomainsApplied?: boolean;
+  strippedBlockedSourcesCount?: number;
+  failureReason?: string;
+  httpErrors?: Array<{
+    toolName: string;
+    path: string;
+    httpStatus?: number;
+    error: string;
+  }>;
+}
+
+export type StageMetricStatus = 'completed' | 'skipped' | 'skipped_fail_fast' | 'failed';
+
+export interface StageBenchmarkMetric {
+  stageId:
+    | 'stage_0_fanout_plan'
+    | 'stage_1_retrieval'
+    | 'stage_2a_extraction'
+    | 'stage_2b_epistemic_audit'
+    | 'stage_2c_terminology'
+    | 'stage_2d_followups';
+  stageLabel: string;
+  status: StageMetricStatus;
+  model: string;
+  durationMs: number;
+  promptTokens: number;
+  candidateTokens: number;
+  totalTokens: number;
+  executedQueriesCount: number;
+  sourcesRetrievedCount: number;
+  skipReason?: string;
+  error?: string;
+}
+
+export interface CompactLlmEnvelope {
+  tool: string;
+  configFingerprint: string;
+  executedAt: string;
+  model: string;
+  modelsUsed?: {
+    search: string;
+    extraction: string;
+    auditing: string;
+  };
+  groundingStatus?: GroundingIntegrityStatus;
+  groundingFailureReason?: string;
+  searchDepth: SearchDepthMode;
+  strictCitations: boolean;
+  structuredData: unknown;
+  epistemic: EpistemicReport;
+  verifiedClaims: Array<{
+    claim: string;
+    status: 'grounded' | 'ungrounded' | 'url_verified';
+    sources: number[];
+  }>;
+  sources: Array<{
+    id: number;
+    title: string;
+    domain: string;
+    url: string;
+    filterStatus: 'allowed' | 'blocked' | 'neutral';
+  }>;
+  newTerminology: Array<{
+    term: string;
+    definition: string;
+  }>;
+  discoveries: DiscoveryReport;
+  resolvedCitations: ResolvedCitationRecord[];
+  nextToolCalls: Array<{
+    category: string;
+    gapAddressed: string;
+    arguments: {
+      query: string;
+      depth: SearchDepthMode;
+      recencyWindow: RecencyWindow;
+      requiredDomains: string[];
+    };
+  }>;
+  stageMetrics?: StageBenchmarkMetric[];
+}
+
+export interface DeepResearchStepView {
+  index: number;
+  type: string;
+  summary: string;
+}
+
+export interface SearchRunRecord {
+  id: string;
+  parentRunId?: string | null;
+  title: string;
+  createdAt: string;
+  durationMs: number;
+  configFingerprint: string;
+  config: SearchRunConfig;
+  resolvedPrompt: string;
+  groundedAnswerText: string;
+  structuredOutput: unknown;
+  executedQueries: string[];
+  sources: GroundedSourceItem[];
+  claimMappings: ClaimCitationMapping[];
+  resolvedCitations?: ResolvedCitationRecord[];
+  epistemic: EpistemicReport;
+  rubricAudit: RubricAuditItem[];
+  discoveries: DiscoveryReport;
+  recommendedSearches: RecommendedSearchItem[];
+  groundingIntegrity?: GroundingIntegrityReport;
+  stageMetrics?: StageBenchmarkMetric[];
+  llmEnvelope: CompactLlmEnvelope;
+  tokenEstimates: {
+    compactLlmTokens: number;
+    fullDebugTokens: number;
+    savedPercent: number;
+  };
+  rawApiCalls: RawApiCallEnvelope[];
+  customToolCalls?: CustomToolCallTrace[];
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  };
+  deepResearchSteps?: DeepResearchStepView[];
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  sessionId: string;
+  role: 'user' | 'model';
+  model: ChatModelId;
+  systemInstruction: string;
+  content: string;
+  executedQueries?: string[];
+  sources?: Array<{ title: string; uri: string }>;
+  createdAt: string;
+}
+
+export interface SearchPlaybook {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  config: SearchRunConfig;
+  createdAt: string;
+  updatedAt: string;
+}
