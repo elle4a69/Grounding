@@ -11,6 +11,12 @@ import {
   extractUniqueResolvedAglc4Citations,
   type Aglc4ContextSource,
 } from '../lib/aglc4Resolver.ts';
+import {
+  checkpointOrchestration,
+  recordOrchestrationEvent,
+  updateOrchestrationMetrics,
+  updateOrchestrationStage,
+} from './orchestrationMonitor.ts';
 import type {
   AnalysisModelId,
   ClaimCitationMapping,
@@ -1437,9 +1443,24 @@ function evaluateGroundingIntegrity(params: {
 
 export async function executeGroundedSearch(
   rawConfig: SearchRunConfig,
-  options?: { parentRunId?: string | null; titleOverride?: string }
+  options?: {
+    parentRunId?: string | null;
+    titleOverride?: string;
+    orchestrationSessionId?: string;
+  }
 ): Promise<SearchRunRecord> {
-  const config = mergeSearchRunConfig(rawConfig);
+  const orchId = options?.orchestrationSessionId;
+  const preStage1Patch = await checkpointOrchestration(orchId, 'Stage 1 — Grounded Retrieval');
+  let config = mergeSearchRunConfig(
+    preStage1Patch ? { ...rawConfig, ...preStage1Patch } : rawConfig
+  );
+  updateOrchestrationStage(orchId, 'Stage 1 — Grounded Retrieval', 'running');
+  recordOrchestrationEvent(orchId, {
+    level: 'info',
+    stage: 'Stage 1 — Grounded Retrieval',
+    message: `Executing ${config.searchDepth === 'fanout' ? '3x Fan-Out' : 'Single'} retrieval on ${config.model}${config.strictDomains ? ' (strictDomains ON)' : ''}`,
+  });
+
   const ai = getGeminiClient();
   const totalStart = Date.now();
   const runId = `run_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -1919,7 +1940,58 @@ Objective: ${resolvedPrompt}${strictFanoutInstruction}`,
     stageMetrics.push(
       ...buildFailFastStage2Metrics(config, reason, executedQueries.length, sources.length)
     );
+    updateOrchestrationStage(orchId, 'Stage 1 — Grounded Retrieval', 'failed', reason);
+    updateOrchestrationMetrics(orchId, {
+      executedQueriesCount: executedQueries.length,
+      sourcesCount: sources.length,
+      strippedBlockedCount: groundingIntegrity.strippedBlockedSourcesCount || 0,
+    });
+    recordOrchestrationEvent(orchId, {
+      level: 'error',
+      stage: 'Stage 1 — Grounded Retrieval',
+      message: reason,
+    });
   } else {
+    updateOrchestrationStage(
+      orchId,
+      'Stage 1 — Grounded Retrieval',
+      'completed',
+      `${executedQueries.length} queries · ${sources.length} sources${
+        groundingIntegrity.strippedBlockedSourcesCount
+          ? ` (${groundingIntegrity.strippedBlockedSourcesCount} blocked stripped)`
+          : ''
+      }`
+    );
+    updateOrchestrationMetrics(orchId, {
+      executedQueriesCount: executedQueries.length,
+      sourcesCount: sources.length,
+      strippedBlockedCount: groundingIntegrity.strippedBlockedSourcesCount || 0,
+    });
+
+    // Safe checkpoint between Stage 1 (Retrieval) and Stage 2 (Extraction / Audit / Discovery / Follow-Ups)
+    const preStage2Patch = await checkpointOrchestration(
+      orchId,
+      'Stage 2 — Extraction, Audit & Discovery'
+    );
+    if (preStage2Patch) {
+      config = mergeSearchRunConfig({ ...config, ...preStage2Patch });
+      // Re-apply blocked domain stripping if operator hot-patched blockedDomains/strictDomains while paused!
+      if (config.strictDomains && config.blockedDomains.length > 0) {
+        const before = sources.length;
+        sources = sources.filter(
+          (s) => classifyDomainFilter(s.domain, config.allowedDomains, config.blockedDomains) !== 'blocked'
+        );
+        if (sources.length < before) {
+          recordOrchestrationEvent(orchId, {
+            level: 'patch',
+            stage: 'Stage 2 — Extraction, Audit & Discovery',
+            message: `Hot-patched strictDomains stripped ${before - sources.length} additional source(s) before Stage 2.`,
+          });
+        }
+      }
+    }
+
+    updateOrchestrationStage(orchId, 'Stage 2 — Extraction, Audit & Discovery', 'running');
     const analysis = await runPostAnalysisStage({
       config,
       resolvedPrompt,
@@ -1935,7 +2007,23 @@ Objective: ${resolvedPrompt}${strictFanoutInstruction}`,
     rubricAudit = analysis.rubricAudit;
     discoveries = analysis.discoveries;
     recommendedSearches = analysis.recommendedSearches;
+    updateOrchestrationStage(
+      orchId,
+      'Stage 2 — Extraction, Audit & Discovery',
+      'completed',
+      `${discoveries.terminology.length} terms · ${recommendedSearches.length} follow-ups`
+    );
   }
+
+  // Final checkpoint before AGLC4 resolution & compact envelope assembly
+  const preFinalizePatch = await checkpointOrchestration(
+    orchId,
+    'Finalize — AGLC4 Citations & Envelope'
+  );
+  if (preFinalizePatch) {
+    config = mergeSearchRunConfig({ ...config, ...preFinalizePatch });
+  }
+  updateOrchestrationStage(orchId, 'Finalize — AGLC4 Citations & Envelope', 'running');
 
   // Aggregate total token consumption across all executed stages
   const totalPromptTokens = stageMetrics.reduce((acc, m) => acc + m.promptTokens, 0);

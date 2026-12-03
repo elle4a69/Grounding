@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Download } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Download } from 'lucide-react';
 import { HistorySidebar } from './components/HistorySidebar.tsx';
 import { RequestComposer } from './components/RequestComposer.tsx';
 import { InspectorTab, ResponseWorkbench } from './components/ResponseWorkbench.tsx';
@@ -10,6 +10,7 @@ import { VoiceLiveView } from './components/VoiceLiveView.tsx';
 import { PlaybooksView } from './components/PlaybooksView.tsx';
 import { LlmDocsView } from './components/LlmDocsView.tsx';
 import { StandardsSuiteView } from './components/StandardsSuiteView.tsx';
+import { OnboardAgentDrawer } from './components/OnboardAgentDrawer.tsx';
 import {
   createDefaultConfig,
   createStarterPlaybooks,
@@ -17,7 +18,14 @@ import {
 } from './lib/defaults.ts';
 import { useAuth } from './contexts/AuthContext.tsx';
 import type {
+  AgentClientSnapshot,
+  AgentDebriefReport,
+  AgentEventKind,
+  AgentFixAction,
+  BenchmarkRunRecord,
+  ChatModelId,
   DeepResearchStepView,
+  OrchestrationSessionView,
   RecommendedSearchItem,
   SearchPlaybook,
   SearchRunConfig,
@@ -150,6 +158,19 @@ export default function App() {
   const [executingFollowUpId, setExecutingFollowUpId] = useState<string | null>(null);
   const [verifyingSourceIndex, setVerifyingSourceIndex] = useState<number | null>(null);
 
+  // Onboard 20/20 Agent & Live Orchestration Monitor state
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [agentTab, setAgentTab] = useState<'monitor' | 'agent'>('monitor');
+  const [autoDebrief, setAutoDebrief] = useState(true);
+  const [agentModel, setAgentModel] = useState<ChatModelId>('gemini-4-hydrogen');
+  const [agentWebSearch, setAgentWebSearch] = useState(true);
+  const [latestDebrief, setLatestDebrief] = useState<AgentDebriefReport | null>(null);
+  const [isDebriefing, setIsDebriefing] = useState(false);
+  const [debriefError, setDebriefError] = useState<string | null>(null);
+  const [activeBenchmarkRun, setActiveBenchmarkRun] = useState<BenchmarkRunRecord | null>(null);
+  const [recentSessions, setRecentSessions] = useState<OrchestrationSessionView[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+
   const pollTimerRef = useRef<number | null>(null);
 
   // Sync dark mode class on <html>
@@ -245,6 +266,191 @@ export default function App() {
     () => runs.find((r) => r.id === activeRunId) || null,
     [runs, activeRunId]
   );
+
+  const activeSession = useMemo(
+    () =>
+      recentSessions.find((s) => s.id === activeSessionId) ||
+      recentSessions[0] ||
+      null,
+    [recentSessions, activeSessionId]
+  );
+
+  const upsertOrchestrationSession = useCallback((session: OrchestrationSessionView) => {
+    setRecentSessions((prev) => {
+      const next = [session, ...prev.filter((item) => item.id !== session.id)];
+      return next.slice(0, 25);
+    });
+  }, []);
+
+  const refreshOrchestrationSessions = useCallback(async () => {
+    try {
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/orchestration/sessions', { headers });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (Array.isArray(data.sessions)) {
+        setRecentSessions(data.sessions as OrchestrationSessionView[]);
+      }
+    } catch {
+      // non-fatal
+    }
+  }, [getAuthHeaders]);
+
+  // Initial load of orchestration sessions
+  useEffect(() => {
+    void refreshOrchestrationSessions();
+  }, [refreshOrchestrationSessions]);
+
+  // Live poll active orchestration sessions while any session is active/paused
+  const hasLiveOrchestration = useMemo(
+    () =>
+      recentSessions.some(
+        (s) => s.status === 'running' || s.status === 'pause_requested' || s.status === 'paused'
+      ),
+    [recentSessions]
+  );
+
+  useEffect(() => {
+    if (!hasLiveOrchestration && !agentOpen) return;
+    const intervalMs = hasLiveOrchestration ? 1200 : 5000;
+    const id = window.setInterval(() => {
+      void refreshOrchestrationSessions();
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [hasLiveOrchestration, agentOpen, refreshOrchestrationSessions]);
+
+  const buildAgentSnapshot = useCallback(
+    (overrides?: Partial<AgentClientSnapshot>): AgentClientSnapshot => ({
+      activeView,
+      draftConfig,
+      activeRun,
+      activeBenchmarkRun,
+      activeOrchestrationSession: activeSession,
+      lastError: errorMessage,
+      liveDeepResearchSteps,
+      ...overrides,
+    }),
+    [
+      activeView,
+      draftConfig,
+      activeRun,
+      activeBenchmarkRun,
+      activeSession,
+      errorMessage,
+      liveDeepResearchSteps,
+    ]
+  );
+
+  const triggerAgentDebrief = useCallback(
+    async (
+      eventKind: AgentEventKind,
+      eventTitle: string,
+      snapshotOverrides?: Partial<AgentClientSnapshot>,
+      focusPrompt?: string,
+      forceOpen = false
+    ) => {
+      if (!forceOpen && !autoDebrief) return;
+      setIsDebriefing(true);
+      setDebriefError(null);
+      if (forceOpen || autoDebrief) {
+        setAgentOpen(true);
+        setAgentTab('agent');
+      }
+      try {
+        const headers = await getAuthHeaders();
+        const resp = await fetch('/api/agent/debrief', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify({
+            eventKind,
+            eventTitle,
+            snapshot: buildAgentSnapshot(snapshotOverrides),
+            model: agentModel,
+            enableGoogleSearch: agentWebSearch,
+            focusPrompt,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data.error || 'Agent debrief request failed.');
+        }
+        if (data.debrief) {
+          setLatestDebrief(data.debrief as AgentDebriefReport);
+        }
+      } catch (err: any) {
+        setDebriefError(err?.message || 'Failed to generate onboard agent debrief.');
+      } finally {
+        setIsDebriefing(false);
+      }
+    },
+    [autoDebrief, getAuthHeaders, buildAgentSnapshot, agentModel, agentWebSearch]
+  );
+
+  const handlePauseSession = async (sessionId: string) => {
+    const headers = await getAuthHeaders();
+    const resp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}/pause`, {
+      method: 'POST',
+      headers,
+    });
+    const data = await resp.json();
+    if (resp.ok && data.session) {
+      upsertOrchestrationSession(data.session as OrchestrationSessionView);
+    }
+  };
+
+  const handleResumeSession = async (sessionId: string) => {
+    const headers = await getAuthHeaders();
+    const resp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}/resume`, {
+      method: 'POST',
+      headers,
+    });
+    const data = await resp.json();
+    if (resp.ok && data.session) {
+      upsertOrchestrationSession(data.session as OrchestrationSessionView);
+    }
+  };
+
+  const handleAbortSession = async (sessionId: string) => {
+    const headers = await getAuthHeaders();
+    const resp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}/abort`, {
+      method: 'POST',
+      headers,
+    });
+    const data = await resp.json();
+    if (resp.ok && data.session) {
+      upsertOrchestrationSession(data.session as OrchestrationSessionView);
+    }
+  };
+
+  const handlePatchSession = async (
+    sessionId: string,
+    patch: Partial<SearchRunConfig>,
+    note: string,
+    resumeAfter: boolean
+  ) => {
+    const headers = await getAuthHeaders();
+    const resp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}/patch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ configPatch: patch, note }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || 'Failed to apply live hot-patch.');
+    }
+    if (data.session) {
+      upsertOrchestrationSession(data.session as OrchestrationSessionView);
+    }
+    // Sync safe patched settings into console draftConfig so future runs retain the fix
+    setDraftConfig((prev) => ({
+      ...prev,
+      ...patch,
+      stages: patch.stages ? { ...prev.stages, ...patch.stages } : prev.stages,
+    }));
+    if (resumeAfter) {
+      await handleResumeSession(sessionId);
+    }
+  };
 
   const prependRun = (record: SearchRunRecord) => {
     setRuns((prev) => [record, ...prev.filter((r) => r.id !== record.id)]);
@@ -369,6 +575,10 @@ export default function App() {
             prependRun(pollData.run);
             setIsRunning(false);
             setRunningStatusText('');
+            void triggerAgentDebrief('deep_research', pollData.run.title, {
+              activeRun: pollData.run,
+              lastError: null,
+            });
             return;
           }
           await new Promise<void>((resolve) => {
@@ -381,28 +591,80 @@ export default function App() {
         return;
       }
 
-      setRunningStatusText(
-        activeCfg.customApi?.enabled
-          ? activeCfg.customApi.executionMode === 'live'
-            ? 'Running Gemini function-calling loop against your server-configured custom API...'
-            : 'Planning legal/custom API function calls & search terms in Dry-Run inspection mode...'
-          : activeCfg.searchDepth === 'fanout'
-            ? 'Decomposing into 3 fan-out legs, running grounded searches & synthesizing JSON...'
-            : 'Executing Gemini grounded search, extracting citations & building LLM envelope...'
-      );
+      setRunningStatusText('Launching monitored orchestration session...');
 
-      const resp = await fetch('/api/search/run', {
+      const startResp = await fetch('/api/orchestration/search/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({ config: activeCfg }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Search execution failed.');
+      const startData = await startResp.json();
+      if (!startResp.ok) {
+        throw new Error(startData.error || 'Search orchestration failed to start.');
       }
-      prependRun(data.run);
+
+      const initialSession = startData.session as OrchestrationSessionView;
+      const sessionId = String(startData.sessionId || initialSession.id);
+      upsertOrchestrationSession(initialSession);
+      setActiveSessionId(sessionId);
+      setAgentOpen(true);
+      setAgentTab('monitor');
+
+      while (true) {
+        await new Promise<void>((resolve) => {
+          pollTimerRef.current = window.setTimeout(resolve, 900);
+        });
+        const pollHeaders = await getAuthHeaders();
+        const pollResp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}`, {
+          headers: pollHeaders,
+        });
+        const pollData = await pollResp.json();
+        if (!pollResp.ok) {
+          throw new Error(pollData.error || 'Failed to poll orchestration session.');
+        }
+
+        const session = pollData.session as OrchestrationSessionView;
+        upsertOrchestrationSession(session);
+
+        if (session.status === 'paused') {
+          setRunningStatusText(
+            `Paused before ${session.pauseCheckpointStage || session.currentStage} — Patch & click Resume (Go) in Live Monitor`
+          );
+          continue;
+        }
+        if (session.status === 'pause_requested') {
+          setRunningStatusText(`Pause requested — waiting for safe checkpoint (${session.currentStage})...`);
+          continue;
+        }
+        setRunningStatusText(session.currentStage || 'Executing orchestration...');
+
+        if (session.status === 'completed') {
+          if (session.resultRun) {
+            prependRun(session.resultRun);
+            void triggerAgentDebrief('search_run', session.resultRun.title, {
+              activeRun: session.resultRun,
+              activeOrchestrationSession: session,
+              lastError: null,
+            });
+          }
+          break;
+        }
+
+        if (session.status === 'aborted') {
+          setErrorMessage('Orchestration aborted by operator.');
+          break;
+        }
+
+        if (session.status === 'failed') {
+          throw new Error(session.error || 'Orchestration execution failed.');
+        }
+      }
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Unexpected error executing search.');
+      const msg = err?.message || 'Unexpected error executing search.';
+      setErrorMessage(msg);
+      void triggerAgentDebrief('error', 'Search Orchestration Error', {
+        lastError: msg,
+      });
     } finally {
       setIsRunning(false);
       setRunningStatusText('');
@@ -446,8 +708,15 @@ export default function App() {
       setCompareAId(runA.id);
       setCompareBId(runB.id);
       setActiveView('compare');
+      void triggerAgentDebrief('repeatability_test', `Repeatability Check: ${runB.title}`, {
+        activeView: 'compare',
+        activeRun: runB,
+        lastError: null,
+      });
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Repeatability check failed.');
+      const msg = err?.message || 'Repeatability check failed.';
+      setErrorMessage(msg);
+      void triggerAgentDebrief('error', 'Repeatability Check Failed', { lastError: msg });
     } finally {
       setIsBenchmarking(false);
     }
@@ -490,10 +759,70 @@ export default function App() {
         });
         return [childRun, ...updatedParent];
       });
+      void triggerAgentDebrief('followup_run', childRun.title, {
+        activeRun: childRun,
+        lastError: null,
+      });
     } catch (err: any) {
-      setErrorMessage(err?.message || 'Failed to execute follow-up search.');
+      const msg = err?.message || 'Failed to execute follow-up search.';
+      setErrorMessage(msg);
+      void triggerAgentDebrief('error', 'Follow-Up Execution Error', { lastError: msg });
     } finally {
       setExecutingFollowUpId(null);
+    }
+  };
+
+  const handleExecuteFixAction = async (
+    fix: AgentFixAction,
+    applyToLiveSession = false,
+    resumeAfter = false
+  ) => {
+    if (
+      applyToLiveSession &&
+      activeSession &&
+      (activeSession.status === 'running' ||
+        activeSession.status === 'pause_requested' ||
+        activeSession.status === 'paused') &&
+      fix.configPatch
+    ) {
+      await handlePatchSession(
+        activeSession.id,
+        fix.configPatch,
+        `Agent fix: ${fix.title}`,
+        resumeAfter
+      );
+      return;
+    }
+
+    if (fix.actionType === 'navigate_view' && fix.targetView) {
+      setActiveView(fix.targetView);
+      return;
+    }
+
+    if (fix.actionType === 'patch_config' || fix.actionType === 'patch_and_rerun') {
+      const patch = fix.configPatch || {};
+      const nextCfg: SearchRunConfig = {
+        ...draftConfig,
+        ...patch,
+        stages: patch.stages ? { ...draftConfig.stages, ...patch.stages } : draftConfig.stages,
+      };
+      setDraftConfig(nextCfg);
+      setActiveView('console');
+      if (fix.actionType === 'patch_and_rerun') {
+        await handleRunSearch(nextCfg);
+      }
+      return;
+    }
+
+    if (fix.actionType === 'run_followup' && fix.followUpQuery) {
+      const nextCfg: SearchRunConfig = {
+        ...draftConfig,
+        prompt: fix.followUpQuery,
+        variables: {},
+      };
+      setDraftConfig(nextCfg);
+      setActiveView('console');
+      await handleRunSearch(nextCfg);
     }
   };
 
@@ -683,8 +1012,27 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: 1 primary action */}
-        <div className="shrink-0">
+        {/* Zone 3: 2 single-line primary actions */}
+        <div className="shrink-0 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAgentOpen((open) => !open)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+              agentOpen
+                ? 'bg-blue-600 text-white border-blue-600'
+                : activeSession?.status === 'paused'
+                  ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700'
+                  : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Activity className={`w-3.5 h-3.5 ${hasLiveOrchestration && activeSession?.status !== 'paused' ? 'animate-pulse' : ''}`} />
+            {activeSession?.status === 'paused'
+              ? 'Paused · Agent'
+              : hasLiveOrchestration
+                ? 'Live · Agent'
+                : 'Onboard Agent'}
+          </button>
+
           <button
             type="button"
             disabled={runs.length === 0}
@@ -756,7 +1104,13 @@ export default function App() {
               config={draftConfig}
               onChangeConfig={setDraftConfig}
               getAuthHeaders={getAuthHeaders}
-              onToolRunCompleted={prependRun}
+              onToolRunCompleted={(record) => {
+                prependRun(record);
+                void triggerAgentDebrief('tool_run', record.title, {
+                  activeRun: record,
+                  lastError: null,
+                });
+              }}
             />
           )}
 
@@ -776,10 +1130,41 @@ export default function App() {
             <StandardsSuiteView
               activeConsoleConfig={draftConfig}
               getAuthHeaders={getAuthHeaders}
+              onOrchestrationStarted={(session) => {
+                upsertOrchestrationSession(session);
+                setActiveSessionId(session.id);
+                setAgentOpen(true);
+                setAgentTab('monitor');
+              }}
+              onOrchestrationUpdated={(session) => {
+                upsertOrchestrationSession(session);
+              }}
+              onBenchmarkCompleted={(run) => {
+                setActiveBenchmarkRun(run);
+                void triggerAgentDebrief('benchmark_run', `${run.suiteName} (${run.overallScore}/100)`, {
+                  activeBenchmarkRun: run,
+                  lastError: null,
+                });
+              }}
+              onBenchmarkError={(msg) => {
+                void triggerAgentDebrief('error', 'Standards Benchmark Failed', {
+                  lastError: msg,
+                });
+              }}
+              onOpenLiveMonitor={() => {
+                setAgentOpen(true);
+                setAgentTab('monitor');
+              }}
             />
           )}
 
-          {activeView === 'chat' && <ChatView activeRun={activeRun} />}
+          {activeView === 'chat' && (
+            <ChatView
+              activeRun={activeRun}
+              buildSnapshot={() => buildAgentSnapshot()}
+              onExecuteFixAction={(fix) => handleExecuteFixAction(fix, false, false)}
+            />
+          )}
 
           {activeView === 'voice' && <VoiceLiveView activeRun={activeRun} />}
 
@@ -787,6 +1172,48 @@ export default function App() {
             <LlmDocsView activeConfig={draftConfig} playbooks={playbooks} />
           )}
         </main>
+
+        <OnboardAgentDrawer
+          isOpen={agentOpen}
+          activeTab={agentTab}
+          onTabChange={setAgentTab}
+          onClose={() => setAgentOpen(false)}
+          autoDebrief={autoDebrief}
+          onToggleAutoDebrief={setAutoDebrief}
+          latestDebrief={latestDebrief}
+          isDebriefing={isDebriefing}
+          debriefError={debriefError}
+          onRequestAuditNow={(focusPrompt) => {
+            const kind: AgentEventKind =
+              activeBenchmarkRun && activeView === 'standards'
+                ? 'benchmark_run'
+                : activeRun
+                  ? 'search_run'
+                  : 'manual_audit';
+            const title =
+              kind === 'benchmark_run' && activeBenchmarkRun
+                ? `${activeBenchmarkRun.suiteName} (${activeBenchmarkRun.overallScore}/100)`
+                : activeRun
+                  ? activeRun.title
+                  : 'On-Demand Full System Audit';
+            void triggerAgentDebrief(kind, title, undefined, focusPrompt, true);
+          }}
+          activeSession={activeSession}
+          recentSessions={recentSessions}
+          onSelectSession={(id) => setActiveSessionId(id)}
+          onPauseSession={handlePauseSession}
+          onResumeSession={handleResumeSession}
+          onAbortSession={handleAbortSession}
+          onPatchSession={handlePatchSession}
+          onExecuteFixAction={handleExecuteFixAction}
+          buildSnapshot={() => buildAgentSnapshot()}
+          activeRun={activeRun}
+          getAuthHeaders={getAuthHeaders}
+          agentModel={agentModel}
+          onChangeAgentModel={setAgentModel}
+          enableWebSearch={agentWebSearch}
+          onToggleWebSearch={setAgentWebSearch}
+        />
       </div>
     </div>
   );

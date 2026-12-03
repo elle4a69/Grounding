@@ -46,18 +46,34 @@ Native Model Context Protocol endpoint mounting 3 tools for external agent frame
 ### 5. Persistent Deep Research Background Agent (`/api/research/*`)
 Starts background Gemini Deep Research interactions (`deep-research-preview-04-2026` on `v1beta`) and persists job state in PostgreSQL (`deep_research_jobs`) so server restarts never lose in-flight runs.
 
-### 6. Zero-Sign-In PostgreSQL Persistence & Optional Account Sync
-- **Works out of the box without sign-in**: Search history, playbooks, multi-turn chat sessions, Deep Research jobs, and benchmark runs automatically save to and load from PostgreSQL under the default workspace identity (`GROUNDING_LAB_MACHINE_UID`).
+### 6. 20/20 Onboard Orchestration Agent (Global Drawer + **Chat** Tab)
+An always-available engineering agent with full visibility into the running application and live Internet access:
+- **Automatic Post-Run & Error Debriefs**: Automatically audits completed search runs, Standards Benchmark suites, follow-ups, tool calls, repeatability checks, Deep Research runs, and errors—or triggers on demand via **Audit Now**.
+- **Full 20/20 System Vision**: Inspects active UI config/run/benchmark/orchestration session state, recent PostgreSQL runs/benchmarks/playbooks/Deep Research jobs, live Custom Legal API status, `README.md`, `/api/docs/llm`, MCP tool definitions, built-in prompts, query grammar notes, and stock benchmark rubrics (strictly excluding API keys and secrets).
+- **Live Internet Verification**: Equipped with Gemini **Google Search grounding** and **URL Context** (toggleable) to verify citations, statutes, and documentation live on the web.
+- **1-Click Executable Fixes**: Returns structured fix recommendations (`patch_config`, `patch_and_rerun`, `run_followup`, `navigate_view`) and—when an orchestration is active or paused—can apply hot-patches directly into the live session and click **Go**.
+- **Interactive UI Q&A**: Ask questions from any view via the dockable **Onboard Agent** drawer or the full-screen **Chat** tab, with multi-turn threads automatically saved to PostgreSQL (`chat_messages`).
+
+### 7. Live Orchestration Monitoring & On-the-Fly Pause / Hot-Patch / Resume
+Monitor running search pipelines and multi-case Standards Benchmark suites in real time without having to cancel and restart from scratch:
+- **Live Polling Telemetry**: Watch stage/case timelines, elapsed timings, executed query counts, retrieved/stripped source counts, and live event logs.
+- **Safe Checkpoint Pausing**: Click **Pause at Checkpoint** to halt cleanly before the next pipeline stage (Stage 1, Stage 2, or Finalize) or before the next benchmark case—preserving all work already completed.
+- **On-the-Fly Hot-Patching**: While paused (or running), patch allowlisted pipeline settings (`model`, `extractionModel`, `auditingModel`, `searchDepth`, `strictDomains`, `strictCitations`, `stages`, `allowedDomains`, `blockedDomains`, `recencyWindow`, or `systemInstruction`) manually in the **Live Maintenance & Hot-Patch** panel or via a 1-click Onboard Agent fix. If `strictDomains` or `blockedDomains` is tightened while paused before Stage 2, newly blocked sources are stripped before extraction/auditing begins.
+- **Resume (Go) or Abort**: Click **Resume (Go)** (or **Patch & Go**) to continue remaining stages/cases with the patched config and a full applied-patches audit trail, or **Abort** cleanly.
+
+### 8. Zero-Sign-In PostgreSQL Persistence & Optional Account Sync
+- **Works out of the box without sign-in**: Search history, playbooks, multi-turn chat & onboard agent sessions, Deep Research jobs, and benchmark runs automatically save to and load from PostgreSQL under the default workspace identity (`GROUNDING_LAB_MACHINE_UID`).
 - **Machine-to-machine runs appear in history**: Calls authenticated via `X-API-Key` or `/mcp` share the same default workspace history unless scoped to a custom UID.
 - **Optional Google Sign-In**: Signing in with Firebase Auth isolates a user's personal workspace from the default workspace. Setting `REQUIRE_AUTH_FOR_HISTORY="true"` enforces sign-in or `X-API-Key` on all history routes.
 
-### 7. Interactive UI Workspaces
+### 9. Interactive UI Workspaces
 - **Console**: Configure prompts, variables, per-stage models, domain allow/block lists, strict mode, JSON schemas, and Custom Legal API integration; inspect grounding metadata, AGLC4 links, epistemic claims, discoveries, and follow-ups.
-- **Standards**: Select benchmark suites/cases, run evaluations, compare Run A vs. Run B deltas, and drill into every stage's raw evidence.
+- **Onboard Agent Drawer** *(top-bar toggle)*: Dockable right-hand workspace with **Live Monitor** (polling, Pause / Hot-Patch / Resume / Abort, stage timeline, event stream) and **Debrief & Ask** (auto-debriefs, 1-click fixes, web-grounded interactive Q&A).
+- **Standards**: Select benchmark suites/cases, run monitored evaluations with live pause/patch/resume support, compare Run A vs. Run B deltas, and drill into every stage's raw evidence.
 - **Playbooks**: Save, reuse, import, and export search configurations.
-- **Chat**: Multi-turn grounded assistant with active run context attachment and PostgreSQL session persistence.
+- **Chat**: Full-screen 20/20 Onboard Agent chat with selectable Gemini models, Google Search grounding, 1-click fix buttons, and PostgreSQL session persistence.
 - **Voice**: Real-time Gemini Live audio bridge over WebSockets.
-- **Export / OpenAPI**: Export OpenAPI 3.1 YAML/JSON specs and LLM integration docs (`/api/openapi.yaml`, `/api/docs/llm`).
+- **Docs / Tool Spec / Export**: Export OpenAPI 3.1 YAML/JSON specs, test tool calls, and view live LLM integration docs (`/api/openapi.yaml`, `/api/docs/llm`).
 
 ---
 
@@ -219,12 +235,30 @@ docker run -p 3030:8080 --env-file .env grounding-lab
 | `GET` | `/api/research/:id` | Poll live steps or retrieve the completed run (recovered from PostgreSQL across restarts). |
 | `GET` | `/api/research` | List Deep Research jobs for the active workspace/user. |
 
+### Live Orchestration Monitor (Async Polling, Pause, Hot-Patch & Resume)
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` | `/api/orchestration/sessions` | List active and recent monitored orchestration sessions. |
+| `GET` | `/api/orchestration/:id` | Poll live stage status, metrics, applied hot-patches, event log, and completed `resultRun` / `resultBenchmark`. |
+| `POST` | `/api/orchestration/search/start` | Launch an async monitored search orchestration with pause/patch checkpoints before Stage 1, Stage 2, and Finalize. |
+| `POST` | `/api/orchestration/benchmark/start` | Launch an async monitored Standards Benchmark suite with a pause/patch checkpoint before every test case. |
+| `POST` | `/api/orchestration/:id/pause` | Request a clean pause at the next safe stage or case checkpoint. |
+| `POST` | `/api/orchestration/:id/patch` | Apply an allowlisted `configPatch` (models, depth, stages, strictDomains, strictCitations, domains, systemInstruction) to a live or paused session. |
+| `POST` | `/api/orchestration/:id/resume` | Resume ("Go") a paused orchestration with all applied hot-patches active. |
+| `POST` | `/api/orchestration/:id/abort` | Cleanly abort an active or paused orchestration session. |
+
+### 20/20 Onboard Orchestration Agent
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `POST` | `/api/agent/debrief` | Generate a structured 20/20 debrief (`verdict`, `headline`, `rundownMarkdown`, `stageHighlights`, `issues`, `recommendedFixes`, web sources) for any run, benchmark, error, or on-demand audit. |
+| `POST` | `/api/agent/ask` | Ask the 20/20 Onboard Agent questions with full system/docs/prompt vision, live Google Search + URL Context, executable fix suggestions, and PostgreSQL thread persistence. |
+
 ### History, Playbooks & Chat Persistence
 | Method | Endpoint | Description |
 | --- | --- | --- |
 | `GET` / `POST` / `DELETE` | `/api/runs`, `/api/runs/:id` | Load, save/import, or delete persisted search runs. |
 | `GET` / `POST` / `DELETE` | `/api/playbooks`, `/api/playbooks/:id` | Load, upsert, or delete reusable search playbooks. |
-| `GET` / `DELETE` | `/api/chat/history`, `/api/chat/history/:sessionId` | Load or clear persisted chat sessions. |
+| `GET` / `DELETE` | `/api/chat/history`, `/api/chat/history/:sessionId` | Load or clear persisted chat and onboard agent sessions. |
 | `POST` | `/api/chat/send` | Send a multi-turn chat message (optionally grounded and attached to the active run) and persist turns. |
 
 ---
@@ -254,6 +288,38 @@ curl -X POST http://localhost:3030/api/benchmarks/run \
     "searchDepth": "single",
     "strictDomains": true,
     "label": "Flash-Lite Baseline"
+  }'
+```
+
+### Live Pause → Hot-Patch → Resume (`POST /api/orchestration/*`)
+```bash
+# 1. Start a monitored orchestration
+SESSION_ID=$(curl -s -X POST http://localhost:3030/api/orchestration/search/start \
+  -H "Content-Type: application/json" \
+  -d '{"config":{"prompt":"Australian Consumer Law s 18 misleading conduct","model":"gemini-3.1-flash-lite","strictDomains":true,"allowedDomains":["legislation.gov.au","accc.gov.au"]}}' \
+  | node -pe 'JSON.parse(require("fs").readFileSync(0,"utf8")).sessionId')
+
+# 2. Pause cleanly at the next safe stage checkpoint
+curl -X POST "http://localhost:3030/api/orchestration/${SESSION_ID}/pause"
+
+# 3. Hot-patch while paused (e.g. enforce strictCitations and upgrade Stage 2 auditing model)
+curl -X POST "http://localhost:3030/api/orchestration/${SESSION_ID}/patch" \
+  -H "Content-Type: application/json" \
+  -d '{"configPatch":{"strictCitations":true,"auditingModel":"gemini-4-hydrogen"},"note":"Tighten citations before Stage 2"}'
+
+# 4. Resume (Go!) and poll until completed
+curl -X POST "http://localhost:3030/api/orchestration/${SESSION_ID}/resume"
+curl "http://localhost:3030/api/orchestration/${SESSION_ID}"
+```
+
+### Ask the 20/20 Onboard Agent (`POST /api/agent/ask`)
+```bash
+curl -X POST http://localhost:3030/api/agent/ask \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-4-hydrogen",
+    "enableGoogleSearch": true,
+    "message": "Audit my latest run, verify the cited Australian statutes on the web, and suggest the exact config patch to eliminate ungrounded claims."
   }'
 ```
 
@@ -296,16 +362,19 @@ curl -X POST http://localhost:3030/mcp \
 ├── Dockerfile                       # Production Node 22 container build
 ├── .env.example                     # Environment variable template
 ├── src/
-│   ├── App.tsx                      # Main workbench shell & workspace state
+│   ├── App.tsx                      # Main workbench shell, live orchestration polling & auto-debriefs
 │   ├── components/
-│   │   ├── StandardsSuiteView.tsx   # Standards Benchmark Suite & Run A vs. B comparison UI
+│   │   ├── OnboardAgentDrawer.tsx   # Dockable Live Monitor (Pause/Patch/Resume) & 20/20 Agent drawer
+│   │   ├── StandardsSuiteView.tsx   # Monitored Standards Benchmark Suite & Run A vs. B comparison UI
 │   │   ├── HistorySidebar.tsx       # Search history, JSON import, theme & optional sign-in
-│   │   ├── ChatView.tsx             # Grounded multi-turn chat workspace
+│   │   ├── ChatView.tsx             # Full-screen 20/20 Onboard Agent chat with 1-click fixes
 │   │   ├── Aglc4LinkedText.tsx      # Inline AGLC4 citation renderer
 │   │   └── ...                      # Console, Playbooks, Voice, and Results inspectors
 │   ├── server/
-│   │   ├── searchEngine.ts          # 5-stage grounding pipeline & Legal Discovery engine
-│   │   ├── benchmarkSuite.ts        # Stock benchmark suites & deterministic 5-stage scorer
+│   │   ├── searchEngine.ts          # 5-stage grounding pipeline with live pause/patch checkpoints
+│   │   ├── benchmarkSuite.ts        # Stock benchmark suites, 5-stage scorer & per-case checkpoints
+│   │   ├── orchestrationMonitor.ts  # Async orchestration session manager (polling, pause, hot-patch, resume)
+│   │   ├── onboardAgent.ts          # 20/20 system context assembler, auto-debrief & web-grounded Q&A engine
 │   │   ├── mcpServer.ts             # Stateless Streamable HTTP MCP server & URL safety guard
 │   │   ├── customApiAdapter.ts      # Optional external / local Custom Legal API adapter
 │   │   └── gemini.ts                # Gemini SDK clients (standard & v1beta Deep Research)

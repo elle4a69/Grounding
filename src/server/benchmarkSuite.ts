@@ -1,6 +1,12 @@
 import crypto from 'crypto';
 import { createDefaultConfig, mergeSearchRunConfig } from '../lib/defaults.ts';
 import { executeGroundedSearch, executeLegalDiscovery, resolveStageModels } from './searchEngine.ts';
+import {
+  checkpointOrchestration,
+  recordOrchestrationEvent,
+  updateOrchestrationMetrics,
+  updateOrchestrationStage,
+} from './orchestrationMonitor.ts';
 import type {
   AnalysisModelId,
   BenchmarkCaseDefinition,
@@ -755,6 +761,7 @@ export interface RunBenchmarkSuiteParams {
   auditingModel?: AnalysisModelId;
   searchDepth?: SearchDepthMode;
   strictDomains?: boolean;
+  orchestrationSessionId?: string;
 }
 
 export async function runStandardsBenchmarkSuite(
@@ -774,13 +781,14 @@ export async function runStandardsBenchmarkSuite(
     throw new Error('No valid test cases selected for this benchmark suite.');
   }
 
-  const searchModel: SearchModelId = params.model || 'gemini-3.1-flash-lite';
-  const fallbackAnalysis: AnalysisModelId =
+  let searchModel: SearchModelId = params.model || 'gemini-3.1-flash-lite';
+  let fallbackAnalysis: AnalysisModelId =
     searchModel === 'deep-research-preview-04-2026' ? 'gemini-4-hydrogen' : searchModel;
-  const extractionModel: AnalysisModelId = params.extractionModel || fallbackAnalysis;
-  const auditingModel: AnalysisModelId = params.auditingModel || fallbackAnalysis;
-  const searchDepth: SearchDepthMode = params.searchDepth === 'fanout' ? 'fanout' : 'single';
-  const strictDomains = params.strictDomains ?? true;
+  let extractionModel: AnalysisModelId = params.extractionModel || fallbackAnalysis;
+  let auditingModel: AnalysisModelId = params.auditingModel || fallbackAnalysis;
+  let searchDepth: SearchDepthMode = params.searchDepth === 'fanout' ? 'fanout' : 'single';
+  let strictDomains = params.strictDomains ?? true;
+  const orchId = params.orchestrationSessionId;
 
   const benchId = `bench_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const createdAt = new Date().toISOString();
@@ -800,9 +808,36 @@ export async function runStandardsBenchmarkSuite(
     .digest('hex')
     .slice(0, 12);
 
-  // Execute cases sequentially (each case already runs parallel legs/stages internally) to keep API quota steady
+  // Execute cases sequentially with live pause/hot-patch checkpoints between every case
   const caseResults: BenchmarkCaseRunResult[] = [];
-  for (const testCase of selectedCases) {
+  for (let idx = 0; idx < selectedCases.length; idx++) {
+    const testCase = selectedCases[idx];
+    const stageLabel = `Case ${idx + 1}/${selectedCases.length}: ${testCase.title}`;
+
+    const livePatch = await checkpointOrchestration(orchId, stageLabel);
+    if (livePatch) {
+      if (livePatch.model) {
+        searchModel = livePatch.model;
+        fallbackAnalysis =
+          searchModel === 'deep-research-preview-04-2026' ? 'gemini-4-hydrogen' : searchModel;
+      }
+      if (livePatch.extractionModel) extractionModel = livePatch.extractionModel;
+      if (livePatch.auditingModel) auditingModel = livePatch.auditingModel;
+      if (livePatch.searchDepth === 'fanout' || livePatch.searchDepth === 'single') {
+        searchDepth = livePatch.searchDepth;
+      }
+      if (typeof livePatch.strictDomains === 'boolean') {
+        strictDomains = livePatch.strictDomains;
+      }
+    }
+
+    updateOrchestrationStage(orchId, stageLabel, 'running');
+    recordOrchestrationEvent(orchId, {
+      level: 'info',
+      stage: stageLabel,
+      message: `Running ${testCase.mode} (${searchModel}, ${searchDepth}${strictDomains ? ', strictDomains' : ''})`,
+    });
+
     if (testCase.mode === 'legal_discovery') {
       const { discovery, run } = await executeLegalDiscovery({
         question: testCase.questionOrQuery,
@@ -817,14 +852,35 @@ export async function runStandardsBenchmarkSuite(
         strictDomains,
       });
 
-      caseResults.push(
-        scoreBenchmarkCase({
-          testCase,
-          run,
-          discovery,
-          strictDomainsRequested: strictDomains,
-        })
+      const scored = scoreBenchmarkCase({
+        testCase,
+        run,
+        discovery,
+        strictDomainsRequested: strictDomains,
+      });
+      caseResults.push(scored);
+      updateOrchestrationStage(
+        orchId,
+        stageLabel,
+        scored.overallScore >= 70 ? 'completed' : 'failed',
+        `Score ${scored.overallScore}/100 (${scored.transparency.sourcesRetrievedCount} sources)`,
+        scored.durationMs
       );
+      updateOrchestrationMetrics(orchId, {
+        completedCases: caseResults.length,
+        totalCases: selectedCases.length,
+        sourcesCount: caseResults.reduce((a, c) => a + c.transparency.sourcesRetrievedCount, 0),
+        executedQueriesCount: caseResults.reduce((a, c) => a + c.transparency.executedQueries.length, 0),
+        strippedBlockedCount: caseResults.reduce(
+          (a, c) => a + c.transparency.strippedBlockedSourcesCount,
+          0
+        ),
+      });
+      recordOrchestrationEvent(orchId, {
+        level: scored.overallScore >= 75 ? 'info' : 'warn',
+        stage: stageLabel,
+        message: `Finished ${testCase.id}: ${scored.overallScore}/100 (faithfulness ${scored.dimensionScores.faithfulness}, citations ${scored.dimensionScores.citationAccuracy})`,
+      });
     } else {
       const config: SearchRunConfig = mergeSearchRunConfig(
         {
@@ -872,13 +928,34 @@ export async function runStandardsBenchmarkSuite(
         titleOverride: `[Standards] ${testCase.title}`,
       });
 
-      caseResults.push(
-        scoreBenchmarkCase({
-          testCase,
-          run,
-          strictDomainsRequested: strictDomains,
-        })
+      const scored = scoreBenchmarkCase({
+        testCase,
+        run,
+        strictDomainsRequested: strictDomains,
+      });
+      caseResults.push(scored);
+      updateOrchestrationStage(
+        orchId,
+        stageLabel,
+        scored.overallScore >= 70 ? 'completed' : 'failed',
+        `Score ${scored.overallScore}/100 (${scored.transparency.sourcesRetrievedCount} sources)`,
+        scored.durationMs
       );
+      updateOrchestrationMetrics(orchId, {
+        completedCases: caseResults.length,
+        totalCases: selectedCases.length,
+        sourcesCount: caseResults.reduce((a, c) => a + c.transparency.sourcesRetrievedCount, 0),
+        executedQueriesCount: caseResults.reduce((a, c) => a + c.transparency.executedQueries.length, 0),
+        strippedBlockedCount: caseResults.reduce(
+          (a, c) => a + c.transparency.strippedBlockedSourcesCount,
+          0
+        ),
+      });
+      recordOrchestrationEvent(orchId, {
+        level: scored.overallScore >= 75 ? 'info' : 'warn',
+        stage: stageLabel,
+        message: `Finished ${testCase.id}: ${scored.overallScore}/100`,
+      });
     }
   }
 

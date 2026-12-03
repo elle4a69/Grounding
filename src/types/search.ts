@@ -553,6 +553,11 @@ export interface ChatMessageRecord {
   content: string;
   executedQueries?: string[];
   sources?: Array<{ title: string; uri: string }>;
+  verdict?: 'healthy' | 'needs_attention' | 'error';
+  stageHighlights?: AgentStageHighlight[];
+  issues?: AgentIssue[];
+  recommendedFixes?: AgentFixAction[];
+  suggestedQuestions?: string[];
   createdAt: string;
 }
 
@@ -564,4 +569,163 @@ export interface SearchPlaybook {
   config: SearchRunConfig;
   createdAt: string;
   updatedAt: string;
+}
+
+// =========================================================================
+// Onboard 20/20 Orchestration Agent Types
+// =========================================================================
+export type AgentEventKind =
+  | 'search_run'
+  | 'followup_run'
+  | 'deep_research'
+  | 'repeatability_test'
+  | 'tool_run'
+  | 'benchmark_run'
+  | 'error'
+  | 'manual_audit';
+
+export type AgentFixActionType =
+  | 'patch_config'
+  | 'patch_and_rerun'
+  | 'run_followup'
+  | 'navigate_view';
+
+export type AgentTargetView =
+  | 'console'
+  | 'playbooks'
+  | 'tool-spec'
+  | 'compare'
+  | 'standards'
+  | 'chat'
+  | 'voice'
+  | 'docs';
+
+export interface AgentFixAction {
+  id: string;
+  title: string;
+  rationale: string;
+  impact: string;
+  actionType: AgentFixActionType;
+  configPatch?: Partial<SearchRunConfig>;
+  followUpQuery?: string;
+  targetDomains?: string[];
+  targetView?: AgentTargetView;
+}
+
+export interface AgentIssue {
+  severity: 'critical' | 'warning' | 'info';
+  stage: string;
+  title: string;
+  detail: string;
+}
+
+export interface AgentStageHighlight {
+  stage: string;
+  status: 'ok' | 'warn' | 'error' | 'skipped';
+  summary: string;
+}
+
+export interface AgentContextVisionSummary {
+  activeView: string;
+  recentRunsCount: number;
+  recentBenchmarksCount: number;
+  savedPlaybooksCount: number;
+  activeResearchJobsCount: number;
+  hasDocsAndPrompts: boolean;
+  webSearchEnabled: boolean;
+}
+
+export interface AgentDebriefReport {
+  id: string;
+  createdAt: string;
+  eventKind: AgentEventKind;
+  eventTitle: string;
+  model: ChatModelId;
+  verdict: 'healthy' | 'needs_attention' | 'error';
+  headline: string;
+  rundownMarkdown: string;
+  stageHighlights: AgentStageHighlight[];
+  issues: AgentIssue[];
+  recommendedFixes: AgentFixAction[];
+  suggestedQuestions: string[];
+  executedQueries: string[];
+  sources: Array<{ title: string; uri: string }>;
+  contextVision: AgentContextVisionSummary;
+}
+
+export interface AgentClientSnapshot {
+  activeView?: string;
+  draftConfig?: SearchRunConfig;
+  activeRun?: SearchRunRecord | null;
+  activeBenchmarkRun?: BenchmarkRunRecord | null;
+  activeOrchestrationSession?: OrchestrationSessionView | null;
+  lastError?: string | null;
+  liveDeepResearchSteps?: DeepResearchStepView[];
+  eventKind?: AgentEventKind;
+  eventTitle?: string;
+}
+
+// =========================================================================
+// Live Orchestration Monitor (Polling + Pause / Hot-Patch / Resume)
+// =========================================================================
+export type OrchestrationKind = 'search_run' | 'benchmark_suite' | 'legal_discovery';
+
+export type OrchestrationStatus =
+  | 'running'
+  | 'pause_requested'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export interface OrchestrationEventItem {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error' | 'patch' | 'checkpoint';
+  stage: string;
+  message: string;
+  detail?: string;
+}
+
+export interface OrchestrationPatchRecord {
+  id: string;
+  timestamp: string;
+  note: string;
+  patchKeys: string[];
+  configPatch: Partial<SearchRunConfig>;
+}
+
+export interface OrchestrationStageRecord {
+  stage: string;
+  status: 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'skipped';
+  durationMs?: number;
+  summary?: string;
+}
+
+export interface OrchestrationSessionView {
+  id: string;
+  kind: OrchestrationKind;
+  title: string;
+  status: OrchestrationStatus;
+  createdAt: string;
+  updatedAt: string;
+  currentStage: string;
+  pauseCheckpointStage?: string | null;
+  progressPercent: number;
+  stages: OrchestrationStageRecord[];
+  events: OrchestrationEventItem[];
+  appliedPatches: OrchestrationPatchRecord[];
+  liveConfig: Partial<SearchRunConfig>;
+  liveMetrics: {
+    executedQueriesCount: number;
+    sourcesCount: number;
+    strippedBlockedCount: number;
+    elapsedMs: number;
+    completedCases?: number;
+    totalCases?: number;
+  };
+  resultRunId?: string | null;
+  resultRun?: SearchRunRecord | null;
+  resultBenchmark?: BenchmarkRunRecord | null;
+  error?: string | null;
 }

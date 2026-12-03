@@ -56,6 +56,23 @@ import {
   runStandardsBenchmarkSuite,
 } from './src/server/benchmarkSuite.ts';
 import {
+  runOnboardAgentAsk,
+  runOnboardAgentDebrief,
+} from './src/server/onboardAgent.ts';
+import {
+  abortOrchestrationSession,
+  completeOrchestrationSession,
+  createOrchestrationSession,
+  failOrchestrationSession,
+  getOrchestrationSession,
+  listOrchestrationSessions,
+  OrchestrationAbortedError,
+  patchOrchestrationSession,
+  pauseOrchestrationSession,
+  resumeOrchestrationSession,
+  updateOrchestrationStage,
+} from './src/server/orchestrationMonitor.ts';
+import {
   AuthRequest,
   getMachineUserIdentity,
   isMachineApiKeyConfigured,
@@ -1258,6 +1275,348 @@ async function startServer() {
       const { status, message } = formatGeminiError(error);
       res.status(status).json({ error: message });
     }
+  });
+
+  // =========================================================================
+  // Onboard 20/20 Vision Orchestration Agent (Post-Run Debriefs & Live Q&A)
+  // =========================================================================
+  app.post('/api/agent/debrief', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? req.body
+        : {}) as Record<string, any>;
+
+      const principal = resolveWorkspacePrincipal(req, 'ui:onboard-agent');
+      const principalUid = principal?.uid || 'machine:grounding-lab';
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+      const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+      const appOrigin = `${protocol}://${host}`;
+
+      const snapshot =
+        body.snapshot && typeof body.snapshot === 'object' ? body.snapshot : {};
+      const enableGoogleSearch = body.enableGoogleSearch !== false;
+      const focusPrompt =
+        typeof body.focusPrompt === 'string' && body.focusPrompt.trim()
+          ? body.focusPrompt.trim().slice(0, 1200)
+          : undefined;
+
+      const debrief = await runOnboardAgentDebrief({
+        principalUid,
+        appOrigin,
+        snapshot,
+        model: body.model,
+        enableGoogleSearch,
+        focusPrompt,
+      });
+
+      if (principal) {
+        try {
+          await saveChatMessagesForUser(
+            principal.uid,
+            principal.email || 'machine@grounding-lab.local',
+            principal.name || null,
+            String(body.sessionId || 'onboard-agent-primary'),
+            [
+              {
+                role: 'model',
+                model: debrief.model,
+                systemInstruction: `Onboard Agent Debrief (${debrief.eventKind})`,
+                content: `[Debrief · ${debrief.eventTitle}]\n${debrief.headline}\n\n${debrief.rundownMarkdown}`,
+              },
+            ]
+          );
+        } catch (dbErr) {
+          console.error('Non-fatal debrief persistence warning:', dbErr);
+        }
+      }
+
+      res.json({ debrief });
+    } catch (error) {
+      const { status, message } = formatGeminiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/agent/ask', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? req.body
+        : {}) as Record<string, any>;
+
+      const message = typeof body.message === 'string' ? body.message.trim() : '';
+      if (!message) {
+        return res.status(400).json({ error: 'Question message cannot be empty.' });
+      }
+
+      const principal = resolveWorkspacePrincipal(req, 'ui:onboard-agent');
+      const principalUid = principal?.uid || 'machine:grounding-lab';
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+      const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+      const appOrigin = `${protocol}://${host}`;
+
+      const sessionId =
+        typeof body.sessionId === 'string' && body.sessionId.trim()
+          ? body.sessionId.trim().slice(0, 80)
+          : 'onboard-agent-primary';
+
+      const result = await runOnboardAgentAsk({
+        principalUid,
+        appOrigin,
+        snapshot: body.snapshot && typeof body.snapshot === 'object' ? body.snapshot : {},
+        message,
+        history: Array.isArray(body.history) ? body.history : [],
+        model: body.model,
+        enableGoogleSearch: body.enableGoogleSearch !== false,
+        customSystemInstruction:
+          typeof body.systemInstruction === 'string' ? body.systemInstruction : undefined,
+      });
+
+      if (principal) {
+        try {
+          await saveChatMessagesForUser(
+            principal.uid,
+            principal.email || 'machine@grounding-lab.local',
+            principal.name || null,
+            sessionId,
+            [
+              {
+                role: 'user',
+                model: result.model,
+                systemInstruction: String(body.systemInstruction || 'Onboard 20/20 Orchestration Agent'),
+                content: message,
+              },
+              {
+                role: 'model',
+                model: result.model,
+                systemInstruction: String(body.systemInstruction || 'Onboard 20/20 Orchestration Agent'),
+                content: result.reply,
+              },
+            ]
+          );
+        } catch (dbErr) {
+          console.error('Non-fatal agent chat DB persistence warning:', dbErr);
+        }
+      }
+
+      res.json(result);
+    } catch (error) {
+      const { status, message } = formatGeminiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // =========================================================================
+  // Live Orchestration Monitor (Async Start, Polling, Pause, Hot-Patch, Resume)
+  // =========================================================================
+  app.get('/api/orchestration/sessions', optionalAuth, (_req: AuthRequest, res) => {
+    res.json({ sessions: listOrchestrationSessions(25) });
+  });
+
+  app.get('/api/orchestration/:id', optionalAuth, (req: AuthRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const session = getOrchestrationSession(id, true);
+    if (!session) {
+      return res.status(404).json({ error: 'Orchestration session not found.' });
+    }
+    res.json({ session });
+  });
+
+  app.post('/api/orchestration/search/start', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const rawConfig = req.body?.config as Partial<SearchRunConfig> | undefined;
+      if (!rawConfig || !rawConfig.prompt?.trim()) {
+        return res.status(400).json({ error: 'A non-empty search prompt is required.' });
+      }
+      const config = mergeSearchRunConfig(rawConfig);
+      const resolvedTitle =
+        config.toolName && config.toolName !== 'gemini_grounded_search'
+          ? `${config.toolName}: ${interpolatePrompt(config.prompt, config.variables || {}).slice(0, 52)}`
+          : interpolatePrompt(config.prompt, config.variables || {}).slice(0, 72);
+
+      const session = createOrchestrationSession({
+        kind: 'search_run',
+        title: resolvedTitle,
+        initialConfig: config,
+        stages: [
+          'Stage 1 — Grounded Retrieval',
+          'Stage 2 — Extraction, Audit & Discovery',
+          'Finalize — AGLC4 Citations & Envelope',
+        ],
+      });
+
+      // Kick off monitored orchestration asynchronously so the UI can poll, pause, hot-patch & resume
+      void (async () => {
+        try {
+          const record = await executeGroundedSearch(config, {
+            orchestrationSessionId: session.id,
+          });
+          updateOrchestrationStage(
+            session.id,
+            'Finalize — AGLC4 Citations & Envelope',
+            'completed',
+            `${record.resolvedCitations?.length || 0} AGLC4 citations · saved to workspace`
+          );
+          await persistRunForRequest(req, record, {
+            fallbackLabel: 'ui:monitored-search',
+          });
+          completeOrchestrationSession(session.id, { resultRun: record });
+        } catch (err) {
+          if (err instanceof OrchestrationAbortedError) {
+            return;
+          }
+          const { message } = formatGeminiError(err);
+          failOrchestrationSession(session.id, message);
+        }
+      })();
+
+      res.json({ sessionId: session.id, session });
+    } catch (error) {
+      const { status, message } = formatGeminiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/orchestration/benchmark/start', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? req.body
+        : {}) as Record<string, any>;
+
+      const suiteId = typeof body.suiteId === 'string' ? body.suiteId.trim() : '';
+      const suite = getBenchmarkSuiteById(suiteId);
+      if (!suite) {
+        return res.status(400).json({
+          error: `Invalid suiteId. Available suites: ${BENCHMARK_SUITES.map((s) => s.id).join(', ')}`,
+        });
+      }
+
+      const caseIds = Array.isArray(body.caseIds)
+        ? body.caseIds.map(String).filter(Boolean)
+        : undefined;
+      const selectedCases =
+        caseIds && caseIds.length > 0
+          ? suite.cases.filter((c) => caseIds.includes(c.id))
+          : suite.cases;
+      if (selectedCases.length === 0) {
+        return res.status(400).json({ error: 'No valid test cases selected.' });
+      }
+
+      const model = VALID_SEARCH_MODELS.includes(body.model as SearchModelId)
+        ? (body.model as SearchModelId)
+        : 'gemini-3.1-flash-lite';
+      const extractionModel = VALID_ANALYSIS_MODELS.includes(body.extractionModel as AnalysisModelId)
+        ? (body.extractionModel as AnalysisModelId)
+        : undefined;
+      const auditingModel = VALID_ANALYSIS_MODELS.includes(body.auditingModel as AnalysisModelId)
+        ? (body.auditingModel as AnalysisModelId)
+        : undefined;
+      const searchDepth = body.searchDepth === 'fanout' ? 'fanout' : 'single';
+      const strictDomains = typeof body.strictDomains === 'boolean' ? body.strictDomains : true;
+      const label = typeof body.label === 'string' ? body.label.trim().slice(0, 80) : undefined;
+
+      const session = createOrchestrationSession({
+        kind: 'benchmark_suite',
+        title: `${suite.name}${label ? ` — ${label}` : ''}`,
+        initialConfig: {
+          model,
+          ...(extractionModel ? { extractionModel } : {}),
+          ...(auditingModel ? { auditingModel } : {}),
+          searchDepth,
+          strictDomains,
+        },
+        stages: selectedCases.map((c, idx) => `Case ${idx + 1}/${selectedCases.length}: ${c.title}`),
+        totalCases: selectedCases.length,
+      });
+
+      const principal = resolveWorkspacePrincipal(req, 'ui:monitored-benchmark');
+
+      void (async () => {
+        try {
+          const benchmark = await runStandardsBenchmarkSuite({
+            suiteId: suite.id,
+            caseIds: selectedCases.map((c) => c.id),
+            label,
+            model,
+            extractionModel,
+            auditingModel,
+            searchDepth,
+            strictDomains,
+            orchestrationSessionId: session.id,
+          });
+
+          if (principal) {
+            try {
+              await saveBenchmarkRun({
+                id: benchmark.id,
+                user: principal,
+                suiteId: benchmark.suiteId,
+                suiteName: benchmark.suiteName,
+                standardReference: benchmark.standardReference,
+                label: benchmark.label,
+                configFingerprint: benchmark.configFingerprint,
+                searchModel: benchmark.searchModel,
+                extractionModel: benchmark.extractionModel,
+                auditingModel: benchmark.auditingModel,
+                searchDepth: benchmark.searchDepth,
+                strictDomains: benchmark.strictDomains,
+                overallScore: benchmark.overallScore,
+                stageScoresJson: benchmark.stageScores,
+                dimensionScoresJson: benchmark.dimensionScores,
+                casesJson: benchmark.cases,
+                totalDurationMs: benchmark.totalDurationMs,
+                totalTokens: benchmark.totalTokens,
+              });
+            } catch (dbErr) {
+              console.error('Non-fatal Postgres benchmark persistence warning:', dbErr);
+            }
+          }
+
+          completeOrchestrationSession(session.id, { resultBenchmark: benchmark });
+        } catch (err) {
+          if (err instanceof OrchestrationAbortedError) {
+            return;
+          }
+          const { message } = formatGeminiError(err);
+          failOrchestrationSession(session.id, message);
+        }
+      })();
+
+      res.json({ sessionId: session.id, session });
+    } catch (error) {
+      const { status, message } = formatGeminiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/orchestration/:id/pause', optionalAuth, (req: AuthRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const session = pauseOrchestrationSession(id);
+    if (!session) return res.status(404).json({ error: 'Orchestration session not found.' });
+    res.json({ session });
+  });
+
+  app.post('/api/orchestration/:id/patch', optionalAuth, (req: AuthRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+    const rawPatch = body.configPatch || body.patch;
+    const note = typeof body.note === 'string' ? body.note : undefined;
+    const patched = patchOrchestrationSession(id, rawPatch, note);
+    if (!patched) return res.status(404).json({ error: 'Orchestration session not found.' });
+    res.json(patched);
+  });
+
+  app.post('/api/orchestration/:id/resume', optionalAuth, (req: AuthRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const session = resumeOrchestrationSession(id);
+    if (!session) return res.status(404).json({ error: 'Orchestration session not found.' });
+    res.json({ session });
+  });
+
+  app.post('/api/orchestration/:id/abort', optionalAuth, (req: AuthRequest, res) => {
+    const id = String(req.params.id || '').trim();
+    const session = abortOrchestrationSession(id);
+    if (!session) return res.status(404).json({ error: 'Orchestration session not found.' });
+    res.json({ session });
   });
 
   // =========================================================================

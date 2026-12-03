@@ -20,6 +20,7 @@ import type {
   BenchmarkRunRecord,
   BenchmarkSuiteDefinition,
   BenchmarkSuiteId,
+  OrchestrationSessionView,
   SearchDepthMode,
   SearchRunConfig,
 } from '../types/search.ts';
@@ -27,6 +28,11 @@ import type {
 interface StandardsSuiteViewProps {
   activeConsoleConfig: SearchRunConfig;
   getAuthHeaders: () => Promise<Record<string, string>>;
+  onOrchestrationStarted?: (session: OrchestrationSessionView) => void;
+  onOrchestrationUpdated?: (session: OrchestrationSessionView) => void;
+  onBenchmarkCompleted?: (run: BenchmarkRunRecord) => void;
+  onBenchmarkError?: (message: string) => void;
+  onOpenLiveMonitor?: () => void;
 }
 
 const STAGE_ROWS: Array<{ key: keyof BenchmarkRunRecord['stageScores']; label: string }> = [
@@ -68,6 +74,11 @@ function formatDelta(a: number, b: number): { text: string; cls: string } {
 export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
   activeConsoleConfig,
   getAuthHeaders,
+  onOrchestrationStarted,
+  onOrchestrationUpdated,
+  onBenchmarkCompleted,
+  onBenchmarkError,
+  onOpenLiveMonitor,
 }) => {
   const [suites, setSuites] = useState<BenchmarkSuiteDefinition[]>([]);
   const [savedRuns, setSavedRuns] = useState<BenchmarkRunRecord[]>([]);
@@ -92,6 +103,8 @@ export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRunning, setIsRunning] = useState(false);
+  const [liveStatusText, setLiveStatusText] = useState<string>('');
+  const [isPausedLive, setIsPausedLive] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
   const [primaryRunId, setPrimaryRunId] = useState<string>('');
@@ -162,10 +175,12 @@ export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
   const handleRunSuite = async () => {
     if (!activeSuite || selectedCaseIds.length === 0) return;
     setIsRunning(true);
+    setIsPausedLive(false);
+    setLiveStatusText('Starting monitored Standards Benchmark session...');
     setError(null);
     try {
       const headers = await getAuthHeaders();
-      const resp = await fetch('/api/benchmarks/run', {
+      const startResp = await fetch('/api/orchestration/benchmark/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({
@@ -179,22 +194,76 @@ export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
           strictDomains,
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Benchmark execution failed.');
+      const startData = await startResp.json();
+      if (!startResp.ok) {
+        throw new Error(startData.error || 'Benchmark execution failed to start.');
       }
-      const newRun = data.benchmark as BenchmarkRunRecord;
-      setSavedRuns((prev) => [newRun, ...prev.filter((r) => r.id !== newRun.id)]);
-      setCompareRunId((prevCompare) => primaryRunId || prevCompare);
-      setPrimaryRunId(newRun.id);
-      if (newRun.cases[0]) {
-        setExpandedCaseId(newRun.cases[0].caseId);
-        setCaseTraceTab('checks');
+
+      const initialSession = startData.session as OrchestrationSessionView;
+      const sessionId = String(startData.sessionId || initialSession.id);
+      onOrchestrationStarted?.(initialSession);
+
+      // Poll live monitored session so user can pause, hot-patch models/depth/strictDomains, and resume mid-suite
+      while (true) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        const pollHeaders = await getAuthHeaders();
+        const pollResp = await fetch(`/api/orchestration/${encodeURIComponent(sessionId)}`, {
+          headers: pollHeaders,
+        });
+        const pollData = await pollResp.json();
+        if (!pollResp.ok) {
+          throw new Error(pollData.error || 'Failed to poll benchmark orchestration.');
+        }
+
+        const session = pollData.session as OrchestrationSessionView;
+        onOrchestrationUpdated?.(session);
+
+        if (session.status === 'paused') {
+          setIsPausedLive(true);
+          setLiveStatusText(
+            `Paused before ${session.pauseCheckpointStage || session.currentStage} — Patch & Resume in Live Monitor`
+          );
+          continue;
+        }
+        setIsPausedLive(false);
+        setLiveStatusText(
+          `${session.currentStage} (${session.liveMetrics.completedCases || 0}/${session.liveMetrics.totalCases || selectedCaseIds.length})`
+        );
+
+        if (session.status === 'completed') {
+          const newRun = session.resultBenchmark as BenchmarkRunRecord | undefined;
+          if (!newRun) {
+            throw new Error('Benchmark orchestration completed without result payload.');
+          }
+          setSavedRuns((prev) => [newRun, ...prev.filter((r) => r.id !== newRun.id)]);
+          setCompareRunId((prevCompare) => primaryRunId || prevCompare);
+          setPrimaryRunId(newRun.id);
+          if (newRun.cases[0]) {
+            setExpandedCaseId(newRun.cases[0].caseId);
+            setCaseTraceTab('checks');
+          }
+          onBenchmarkCompleted?.(newRun);
+          break;
+        }
+
+        if (session.status === 'aborted') {
+          setError('Benchmark orchestration was aborted by operator.');
+          break;
+        }
+
+        if (session.status === 'failed') {
+          const errMsg = session.error || 'Benchmark orchestration failed.';
+          throw new Error(errMsg);
+        }
       }
     } catch (e: any) {
-      setError(e?.message || 'Failed to execute benchmark suite.');
+      const msg = e?.message || 'Failed to execute benchmark suite.';
+      setError(msg);
+      onBenchmarkError?.(msg);
     } finally {
       setIsRunning(false);
+      setIsPausedLive(false);
+      setLiveStatusText('');
     }
   };
 
@@ -455,8 +524,11 @@ export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
               >
                 {isRunning ? (
                   <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    Running {selectedCaseIds.length} Standards Cases & Scoring All Stages...
+                    <RefreshCw className={`w-3.5 h-3.5 ${isPausedLive ? '' : 'animate-spin'}`} />
+                    <span className="truncate">
+                      {liveStatusText ||
+                        `Running ${selectedCaseIds.length} Standards Cases & Scoring All Stages...`}
+                    </span>
                   </>
                 ) : (
                   <>
@@ -466,6 +538,16 @@ export const StandardsSuiteView: React.FC<StandardsSuiteViewProps> = ({
                   </>
                 )}
               </button>
+
+              {isRunning && onOpenLiveMonitor && (
+                <button
+                  type="button"
+                  onClick={onOpenLiveMonitor}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Open Live Monitor to Pause, Hot-Patch &amp; Resume
+                </button>
+              )}
             </div>
           </div>
         </div>

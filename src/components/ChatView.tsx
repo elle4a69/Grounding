@@ -1,13 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ExternalLink, RotateCcw, Send } from 'lucide-react';
+import { ExternalLink, RotateCcw, Send, Wrench } from 'lucide-react';
 import { CHAT_ROLE_PRESETS } from '../lib/defaults.ts';
 import { Aglc4LinkedText } from './Aglc4LinkedText.tsx';
 import type { Aglc4ContextSource } from '../lib/aglc4Resolver.ts';
-import type { ChatMessageRecord, ChatModelId, SearchRunRecord } from '../types/search.ts';
+import type {
+  AgentClientSnapshot,
+  AgentFixAction,
+  ChatMessageRecord,
+  ChatModelId,
+  SearchRunRecord,
+} from '../types/search.ts';
 import { useAuth } from '../contexts/AuthContext.tsx';
 
 interface ChatViewProps {
   activeRun: SearchRunRecord | null;
+  buildSnapshot?: () => AgentClientSnapshot;
+  onExecuteFixAction?: (fix: AgentFixAction) => Promise<void>;
 }
 
 const CHAT_MODELS: Array<{ id: ChatModelId; label: string; role: string }> = [
@@ -19,7 +27,11 @@ const CHAT_MODELS: Array<{ id: ChatModelId; label: string; role: string }> = [
 
 const SESSION_ID = 'grounding-lab-primary';
 
-export function ChatView({ activeRun }: ChatViewProps) {
+function isSafeExternalUrl(url: string): boolean {
+  return /^https?:\/\//i.test(String(url || '').trim());
+}
+
+export function ChatView({ activeRun, buildSnapshot, onExecuteFixAction }: ChatViewProps) {
   const { user, getAuthHeaders } = useAuth();
   const [model, setModel] = useState<ChatModelId>('gemini-4-hydrogen');
   const [rolePresetId, setRolePresetId] = useState(CHAT_ROLE_PRESETS[0].id);
@@ -80,9 +92,9 @@ export function ChatView({ activeRun }: ChatViewProps) {
     }
   };
 
-  const handleSend = async (e?: React.FormEvent) => {
+  const handleSend = async (e?: React.FormEvent, overridePrompt?: string) => {
     e?.preventDefault();
-    const trimmed = input.trim();
+    const trimmed = (overridePrompt ?? input).trim();
     if (!trimmed || isSending) return;
 
     setError(null);
@@ -98,32 +110,19 @@ export function ChatView({ activeRun }: ChatViewProps) {
 
     const nextHistory = [...messages, userMsg];
     setMessages(nextHistory);
-    setInput('');
+    if (!overridePrompt) setInput('');
     setIsSending(true);
 
     try {
       const headers = await getAuthHeaders();
-      const attachedRunSummary =
-        attachActiveRun && activeRun
-          ? JSON.stringify(
-              {
-                title: activeRun.title,
-                resolvedPrompt: activeRun.resolvedPrompt,
-                executedQueries: activeRun.executedQueries,
-                structuredOutput: activeRun.structuredOutput,
-                epistemic: activeRun.epistemic,
-                sources: activeRun.sources.slice(0, 10).map((s) => ({
-                  title: s.title,
-                  domain: s.domain,
-                  url: s.uri,
-                })),
-              },
-              null,
-              2
-            )
-          : '';
+      const baseSnapshot: AgentClientSnapshot = buildSnapshot
+        ? buildSnapshot()
+        : { activeView: 'chat', activeRun: attachActiveRun ? activeRun : null };
+      const effectiveSnapshot: AgentClientSnapshot = attachActiveRun
+        ? baseSnapshot
+        : { ...baseSnapshot, activeRun: null };
 
-      const resp = await fetch('/api/chat/send', {
+      const resp = await fetch('/api/agent/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({
@@ -131,7 +130,7 @@ export function ChatView({ activeRun }: ChatViewProps) {
           model,
           systemInstruction,
           enableGoogleSearch,
-          attachedRunSummary,
+          snapshot: effectiveSnapshot,
           history: messages.map((m) => ({ role: m.role, content: m.content })),
           message: trimmed,
         }),
@@ -151,6 +150,8 @@ export function ChatView({ activeRun }: ChatViewProps) {
         content: data.reply || '',
         executedQueries: data.executedQueries || [],
         sources: data.sources || [],
+        recommendedFixes: Array.isArray(data.recommendedFixes) ? data.recommendedFixes : [],
+        suggestedQuestions: Array.isArray(data.suggestedQuestions) ? data.suggestedQuestions : [],
         createdAt: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, modelMsg]);
@@ -167,10 +168,10 @@ export function ChatView({ activeRun }: ChatViewProps) {
       <aside className="p-4 space-y-4 overflow-y-auto bg-slate-50/50 dark:bg-slate-900/30">
         <div>
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Gemini Assistant Config
+            20/20 Onboard Agent Chat
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Multi-turn technical chat with selectable Gemini 4 &amp; Flash Lite models and role instructions.
+            Full visibility into live runs, benchmarks, orchestration sessions, README, MCP docs, prompts, and live Google Search.
           </p>
         </div>
 
@@ -367,17 +368,53 @@ export function ChatView({ activeRun }: ChatViewProps) {
 
                 {msg.sources && msg.sources.length > 0 && (
                   <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
-                    {msg.sources.slice(0, 6).map((s, idx) => (
-                      <a
-                        key={idx}
-                        href={s.uri}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[11px] font-mono text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                    {msg.sources
+                      .filter((s) => isSafeExternalUrl(s.uri))
+                      .slice(0, 6)
+                      .map((s, idx) => (
+                        <a
+                          key={idx}
+                          href={s.uri}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-mono text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                        >
+                          {s.title}
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      ))}
+                  </div>
+                )}
+
+                {msg.recommendedFixes && msg.recommendedFixes.length > 0 && onExecuteFixAction && (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    {msg.recommendedFixes.map((fix) => (
+                      <button
+                        key={fix.id}
+                        type="button"
+                        onClick={() => void onExecuteFixAction(fix)}
+                        title={fix.rationale}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors"
                       >
-                        {s.title}
-                        <ExternalLink className="w-2.5 h-2.5" />
-                      </a>
+                        <Wrench className="w-3 h-3 shrink-0" />
+                        {fix.title}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {msg.suggestedQuestions && msg.suggestedQuestions.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {msg.suggestedQuestions.slice(0, 3).map((q, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={isSending}
+                        onClick={() => void handleSend(undefined, q)}
+                        className="text-left px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-blue-400 dark:hover:border-blue-600 transition-colors"
+                      >
+                        {q}
+                      </button>
                     ))}
                   </div>
                 )}
