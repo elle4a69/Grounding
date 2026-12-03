@@ -35,24 +35,32 @@ import {
 import {
   clearChatSessionForUser,
   createDeepResearchJob,
+  deleteBenchmarkRun,
   deletePlaybookForUser,
   deleteSearchRunForUser,
   getDeepResearchJob,
+  listBenchmarkRuns,
   listChatMessagesForUser,
   listDeepResearchJobs,
   listPlaybooksForUser,
   listSearchRunsForUser,
+  saveBenchmarkRun,
   saveChatMessagesForUser,
   saveSearchRunForUser,
   updateDeepResearchJob,
   upsertPlaybookForUser,
 } from './src/db/repository.ts';
 import {
+  BENCHMARK_SUITES,
+  getBenchmarkSuiteById,
+  runStandardsBenchmarkSuite,
+} from './src/server/benchmarkSuite.ts';
+import {
   AuthRequest,
   getMachineUserIdentity,
   isMachineApiKeyConfigured,
   optionalAuth,
-  requireAuth,
+  resolveWorkspacePrincipal,
 } from './src/middleware/auth.ts';
 import {
   handleMcpDelete,
@@ -63,6 +71,11 @@ import {
 } from './src/server/mcpServer.ts';
 import type {
   AnalysisModelId,
+  BenchmarkCaseRunResult,
+  BenchmarkDimensionScores,
+  BenchmarkRunRecord,
+  BenchmarkStageScoresSummary,
+  BenchmarkSuiteId,
   ChatModelId,
   SearchModelId,
   SearchPlaybook,
@@ -100,11 +113,15 @@ async function startServer() {
   app.delete('/mcp', optionalAuth, handleMcpDelete);
 
   // =========================================================================
-  // Authenticated Cloud SQL Persistence Routes
+  // Cloud SQL Persistence Routes (Works without sign-in; isolated per user when signed in)
   // =========================================================================
-  app.get('/api/runs', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/runs', optionalAuth, async (req: AuthRequest, res) => {
     try {
-      const rows = await listSearchRunsForUser(req.user!.uid);
+      const principal = resolveWorkspacePrincipal(req, 'ui:workspace');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to load search runs.' });
+      }
+      const rows = await listSearchRunsForUser(principal.uid);
       const runs = rows.map((row) => row.resultJson as SearchRunRecord);
       res.json({ runs });
     } catch (error: any) {
@@ -112,16 +129,20 @@ async function startServer() {
     }
   });
 
-  app.post('/api/runs', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/runs', optionalAuth, async (req: AuthRequest, res) => {
     try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:workspace');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to save search runs.' });
+      }
       const run = req.body?.run as SearchRunRecord | undefined;
       if (!run || !run.id) {
         return res.status(400).json({ error: 'Invalid search run payload.' });
       }
       await saveSearchRunForUser(
-        req.user!.uid,
-        req.user!.email || 'user@example.com',
-        req.user!.name || null,
+        principal.uid,
+        principal.email || 'machine@grounding-lab.local',
+        principal.name || null,
         {
           id: run.id,
           parentRunId: run.parentRunId ?? null,
@@ -141,20 +162,28 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/runs/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/runs/:id', optionalAuth, async (req: AuthRequest, res) => {
     try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:workspace');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to delete search runs.' });
+      }
       const runId = String(req.params.id || '');
       if (!runId) return res.status(400).json({ error: 'Missing run ID.' });
-      await deleteSearchRunForUser(req.user!.uid, runId);
+      await deleteSearchRunForUser(principal.uid, runId);
       res.json({ deleted: true });
     } catch (error: any) {
       res.status(500).json({ error: error.message || 'Failed to delete search run.' });
     }
   });
 
-  app.get('/api/playbooks', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/playbooks', optionalAuth, async (req: AuthRequest, res) => {
     try {
-      const rows = await listPlaybooksForUser(req.user!.uid);
+      const principal = resolveWorkspacePrincipal(req, 'ui:workspace');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to load playbooks.' });
+      }
+      const rows = await listPlaybooksForUser(principal.uid);
       const items: SearchPlaybook[] = rows.map((row) => {
         const rawConfig = row.configJson as SearchRunConfig;
         const migratedCustomApi = migrateLegacyAusLawCustomApi(rawConfig?.customApi);
@@ -178,8 +207,12 @@ async function startServer() {
     }
   });
 
-  app.post('/api/playbooks', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/playbooks', optionalAuth, async (req: AuthRequest, res) => {
     try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:workspace');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to save playbooks.' });
+      }
       const pb = req.body?.playbook as SearchPlaybook | undefined;
       if (!pb || !pb.id || !pb.name?.trim() || !pb.config) {
         return res.status(400).json({ error: 'Playbook id, name, and config are required.' });
@@ -190,9 +223,9 @@ async function startServer() {
           ? { ...pb.config, customApi: migratedCustomApi }
           : pb.config;
       const saved = await upsertPlaybookForUser(
-        req.user!.uid,
-        req.user!.email || 'user@example.com',
-        req.user!.name || null,
+        principal.uid,
+        principal.email || 'machine@grounding-lab.local',
+        principal.name || null,
         {
           id: pb.id,
           name: pb.name.trim(),
@@ -217,11 +250,15 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/playbooks/:id', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/playbooks/:id', optionalAuth, async (req: AuthRequest, res) => {
     try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:workspace');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to delete playbooks.' });
+      }
       const id = String(req.params.id || '');
       if (!id) return res.status(400).json({ error: 'Missing playbook ID.' });
-      await deletePlaybookForUser(req.user!.uid, id);
+      await deletePlaybookForUser(principal.uid, id);
       res.json({ deleted: true });
     } catch (error: any) {
       res.status(500).json({ error: error.message || 'Failed to delete playbook.' });
@@ -285,31 +322,11 @@ async function startServer() {
       const config = mergeSearchRunConfig(rawConfig);
       const record = await executeGroundedSearch(config);
 
-      if (req.user) {
-        try {
-          await saveSearchRunForUser(
-            req.user.uid,
-            req.user.email || 'user@example.com',
-            req.user.name || null,
-            {
-              id: record.id,
-              parentRunId: null,
-              title: record.title,
-              configFingerprint: record.configFingerprint,
-              model: record.config.model,
-              executionMode: record.config.searchDepth,
-              prompt: record.resolvedPrompt,
-              configJson: record.config,
-              resultJson: record,
-              durationMs: record.durationMs,
-            }
-          );
-        } catch (dbErr) {
-          console.error('Non-fatal DB persistence warning:', dbErr);
-        }
-      }
+      const persisted = await persistRunForRequest(req, record, {
+        fallbackLabel: 'ui:search-run',
+      });
 
-      res.json({ run: record });
+      res.json({ run: record, persisted });
     } catch (error) {
       const { status, message } = formatGeminiError(error);
       res.status(status).json({ error: message });
@@ -578,6 +595,142 @@ async function startServer() {
     }
   });
 
+  // =========================================================================
+  // Repeatable Standards Benchmark Suites (RAGAS / LegalBench / AGLC4)
+  // =========================================================================
+  app.get('/api/benchmarks/suites', (_req, res) => {
+    res.json({ suites: BENCHMARK_SUITES });
+  });
+
+  app.get('/api/benchmarks/runs', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:standards-benchmark');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to load benchmark runs.' });
+      }
+      const limit = req.query.limit ? Number(req.query.limit) : 40;
+      const rows = await listBenchmarkRuns(
+        principal.uid,
+        Number.isFinite(limit) ? limit : 40
+      );
+      const runs: BenchmarkRunRecord[] = rows.map((r) => ({
+        id: r.id,
+        suiteId: r.suiteId as BenchmarkSuiteId,
+        suiteName: r.suiteName,
+        standardReference: r.standardReference,
+        label: r.label,
+        createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+        configFingerprint: r.configFingerprint,
+        searchModel: r.searchModel,
+        extractionModel: r.extractionModel,
+        auditingModel: r.auditingModel,
+        searchDepth: r.searchDepth === 'fanout' ? 'fanout' : 'single',
+        strictDomains: Boolean(r.strictDomains),
+        overallScore: r.overallScore,
+        stageScores: r.stageScoresJson as BenchmarkStageScoresSummary,
+        dimensionScores: r.dimensionScoresJson as BenchmarkDimensionScores,
+        totalDurationMs: r.totalDurationMs,
+        totalTokens: r.totalTokens,
+        caseCount: Array.isArray(r.casesJson) ? r.casesJson.length : 0,
+        cases: (Array.isArray(r.casesJson) ? r.casesJson : []) as BenchmarkCaseRunResult[],
+      }));
+      res.json({ runs });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to load benchmark runs.' });
+    }
+  });
+
+  app.post('/api/benchmarks/run', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? req.body
+        : {}) as Record<string, any>;
+
+      const suiteId = typeof body.suiteId === 'string' ? body.suiteId.trim() : '';
+      const suite = getBenchmarkSuiteById(suiteId);
+      if (!suite) {
+        return res.status(400).json({
+          error: `Invalid suiteId. Available suites: ${BENCHMARK_SUITES.map((s) => s.id).join(', ')}`,
+        });
+      }
+
+      const caseIds = Array.isArray(body.caseIds)
+        ? body.caseIds.map(String).filter(Boolean)
+        : undefined;
+      const model = VALID_SEARCH_MODELS.includes(body.model as SearchModelId)
+        ? (body.model as SearchModelId)
+        : undefined;
+      const extractionModel = VALID_ANALYSIS_MODELS.includes(body.extractionModel as AnalysisModelId)
+        ? (body.extractionModel as AnalysisModelId)
+        : undefined;
+      const auditingModel = VALID_ANALYSIS_MODELS.includes(body.auditingModel as AnalysisModelId)
+        ? (body.auditingModel as AnalysisModelId)
+        : undefined;
+      const searchDepth = body.searchDepth === 'fanout' ? 'fanout' : 'single';
+      const strictDomains = typeof body.strictDomains === 'boolean' ? body.strictDomains : true;
+      const label = typeof body.label === 'string' ? body.label.trim().slice(0, 80) : undefined;
+
+      const benchmark = await runStandardsBenchmarkSuite({
+        suiteId: suite.id,
+        caseIds,
+        label,
+        model,
+        extractionModel,
+        auditingModel,
+        searchDepth,
+        strictDomains,
+      });
+
+      let persisted = false;
+      try {
+        const principal = req.user || getMachineUserIdentity('api:standards-benchmark');
+        await saveBenchmarkRun({
+          id: benchmark.id,
+          user: principal,
+          suiteId: benchmark.suiteId,
+          suiteName: benchmark.suiteName,
+          standardReference: benchmark.standardReference,
+          label: benchmark.label,
+          configFingerprint: benchmark.configFingerprint,
+          searchModel: benchmark.searchModel,
+          extractionModel: benchmark.extractionModel,
+          auditingModel: benchmark.auditingModel,
+          searchDepth: benchmark.searchDepth,
+          strictDomains: benchmark.strictDomains,
+          overallScore: benchmark.overallScore,
+          stageScoresJson: benchmark.stageScores,
+          dimensionScoresJson: benchmark.dimensionScores,
+          casesJson: benchmark.cases,
+          totalDurationMs: benchmark.totalDurationMs,
+          totalTokens: benchmark.totalTokens,
+        });
+        persisted = true;
+      } catch (dbErr) {
+        console.error('Non-fatal Postgres benchmark persistence warning:', dbErr);
+      }
+
+      res.json({ benchmark, persisted });
+    } catch (error) {
+      const { status, message } = formatGeminiError(error);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.delete('/api/benchmarks/runs/:id', optionalAuth, async (req: AuthRequest, res) => {
+    try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:standards-benchmark');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to delete benchmark runs.' });
+      }
+      const id = String(req.params.id || '').trim();
+      if (!id) return res.status(400).json({ error: 'Missing benchmark run ID.' });
+      await deleteBenchmarkRun(id, principal.uid);
+      res.json({ deleted: true });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to delete benchmark run.' });
+    }
+  });
+
   // Machine-callable LLM Tool Execution Endpoint (Dialogflow CX / Vertex AI / MCP friendly)
   app.post('/api/tools/execute', optionalAuth, async (req: AuthRequest, res) => {
     try {
@@ -779,10 +932,14 @@ async function startServer() {
   // =========================================================================
   // Deep Research Background Agent (Interactions API — Postgres Persisted)
   // =========================================================================
-  app.get('/api/research', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/research', optionalAuth, async (req: AuthRequest, res) => {
     try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:deep-research');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to load Deep Research jobs.' });
+      }
       const limit = req.query.limit ? Number(req.query.limit) : 50;
-      const jobs = await listDeepResearchJobs(req.user!.uid, Number.isFinite(limit) ? limit : 50);
+      const jobs = await listDeepResearchJobs(principal.uid, Number.isFinite(limit) ? limit : 50);
       res.json({ jobs });
     } catch (error: any) {
       res.status(500).json({ error: error.message || 'Failed to load Deep Research jobs.' });
@@ -965,10 +1122,14 @@ async function startServer() {
   // =========================================================================
   // Multi-Turn Gemini Chatbot Routes (with Cloud SQL persistence)
   // =========================================================================
-  app.get('/api/chat/history', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/chat/history', optionalAuth, async (req: AuthRequest, res) => {
     try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:chat');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to load chat history.' });
+      }
       const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
-      const rows = await listChatMessagesForUser(req.user!.uid, sessionId);
+      const rows = await listChatMessagesForUser(principal.uid, sessionId);
       res.json({
         messages: rows.map((r) => ({
           id: String(r.id),
@@ -985,10 +1146,14 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/chat/history/:sessionId', requireAuth, async (req: AuthRequest, res) => {
+  app.delete('/api/chat/history/:sessionId', optionalAuth, async (req: AuthRequest, res) => {
     try {
+      const principal = resolveWorkspacePrincipal(req, 'ui:chat');
+      if (!principal) {
+        return res.status(401).json({ error: 'Unauthorized: Sign-in required to clear chat history.' });
+      }
       const sessionId = String(req.params.sessionId || 'default');
-      await clearChatSessionForUser(req.user!.uid, sessionId);
+      await clearChatSessionForUser(principal.uid, sessionId);
       res.json({ cleared: true });
     } catch (error: any) {
       res.status(500).json({ error: error.message || 'Failed to clear chat session.' });
@@ -1055,12 +1220,13 @@ async function startServer() {
         }))
         .filter((s: { uri: string }) => Boolean(s.uri));
 
-      if (req.user) {
+      const chatPrincipal = resolveWorkspacePrincipal(req, 'ui:chat');
+      if (chatPrincipal) {
         try {
           await saveChatMessagesForUser(
-            req.user.uid,
-            req.user.email || 'user@example.com',
-            req.user.name || null,
+            chatPrincipal.uid,
+            chatPrincipal.email || 'machine@grounding-lab.local',
+            chatPrincipal.name || null,
             String(sessionId),
             [
               {

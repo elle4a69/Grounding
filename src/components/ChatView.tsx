@@ -36,11 +36,10 @@ export function ChatView({ activeRun }: ChatViewProps) {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isSending]);
 
-  // Load persisted chat history from PostgreSQL when authenticated
+  // Load persisted chat history from PostgreSQL automatically
   useEffect(() => {
     let cancelled = false;
     async function loadHistory() {
-      if (!user) return;
       try {
         const headers = await getAuthHeaders();
         const resp = await fetch(`/api/chat/history?sessionId=${encodeURIComponent(SESSION_ID)}`, {
@@ -70,16 +69,14 @@ export function ChatView({ activeRun }: ChatViewProps) {
   const handleClear = async () => {
     setMessages([]);
     setError(null);
-    if (user) {
-      try {
-        const headers = await getAuthHeaders();
-        await fetch(`/api/chat/history/${encodeURIComponent(SESSION_ID)}`, {
-          method: 'DELETE',
-          headers,
-        });
-      } catch {
-        // ignore
-      }
+    try {
+      const headers = await getAuthHeaders();
+      await fetch(`/api/chat/history/${encodeURIComponent(SESSION_ID)}`, {
+        method: 'DELETE',
+        headers,
+      });
+    } catch {
+      // ignore
     }
   };
 

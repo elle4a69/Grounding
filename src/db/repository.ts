@@ -1,6 +1,13 @@
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { db } from './index.ts';
-import { chatMessages, deepResearchJobs, playbooks, searchRuns, users } from './schema.ts';
+import {
+  benchmarkRuns,
+  chatMessages,
+  deepResearchJobs,
+  playbooks,
+  searchRuns,
+  users,
+} from './schema.ts';
 
 export async function getOrCreateUser(uid: string, email: string, displayName?: string | null) {
   try {
@@ -46,6 +53,16 @@ export async function saveSearchRunForUser(
 ) {
   try {
     const user = await getOrCreateUser(uid, email, displayName);
+    const existing = await db
+      .select({ id: searchRuns.id, userId: searchRuns.userId })
+      .from(searchRuns)
+      .where(eq(searchRuns.id, run.id))
+      .limit(1);
+
+    if (existing.length > 0 && existing[0].userId !== user.id) {
+      throw new Error('Forbidden: search run belongs to another account.');
+    }
+
     const inserted = await db
       .insert(searchRuns)
       .values({
@@ -427,5 +444,164 @@ export async function listDeepResearchJobs(uid?: string, limit = 50) {
   } catch (error) {
     console.error('Database listDeepResearchJobs failed:', error);
     throw new Error('Failed to list Deep Research jobs.', { cause: error });
+  }
+}
+
+export async function saveBenchmarkRun(params: {
+  id: string;
+  user?: { uid: string; email?: string; name?: string | null };
+  suiteId: string;
+  suiteName: string;
+  standardReference: string;
+  label: string;
+  configFingerprint: string;
+  searchModel: string;
+  extractionModel: string;
+  auditingModel: string;
+  searchDepth: string;
+  strictDomains: boolean;
+  overallScore: number;
+  stageScoresJson: unknown;
+  dimensionScoresJson: unknown;
+  casesJson: unknown;
+  totalDurationMs: number;
+  totalTokens: number;
+}) {
+  try {
+    let userId: number | null = null;
+    if (params.user?.uid) {
+      const user = await getOrCreateUser(
+        params.user.uid,
+        params.user.email || 'machine@grounding-lab.local',
+        params.user.name ?? null
+      );
+      userId = user.id;
+    }
+
+    const existing = await db
+      .select({ id: benchmarkRuns.id, userId: benchmarkRuns.userId })
+      .from(benchmarkRuns)
+      .where(eq(benchmarkRuns.id, params.id))
+      .limit(1);
+
+    if (existing.length > 0 && existing[0].userId !== userId) {
+      throw new Error('Forbidden: benchmark run belongs to another account.');
+    }
+
+    const inserted = await db
+      .insert(benchmarkRuns)
+      .values({
+        id: params.id,
+        userId,
+        suiteId: params.suiteId,
+        suiteName: params.suiteName,
+        standardReference: params.standardReference,
+        label: params.label,
+        configFingerprint: params.configFingerprint,
+        searchModel: params.searchModel,
+        extractionModel: params.extractionModel,
+        auditingModel: params.auditingModel,
+        searchDepth: params.searchDepth,
+        strictDomains: params.strictDomains ? 1 : 0,
+        overallScore: Math.round(params.overallScore),
+        stageScoresJson: params.stageScoresJson,
+        dimensionScoresJson: params.dimensionScoresJson,
+        casesJson: params.casesJson,
+        totalDurationMs: Math.round(params.totalDurationMs),
+        totalTokens: Math.round(params.totalTokens),
+      })
+      .onConflictDoUpdate({
+        target: benchmarkRuns.id,
+        set: {
+          overallScore: Math.round(params.overallScore),
+          stageScoresJson: params.stageScoresJson,
+          dimensionScoresJson: params.dimensionScoresJson,
+          casesJson: params.casesJson,
+          totalDurationMs: Math.round(params.totalDurationMs),
+          totalTokens: Math.round(params.totalTokens),
+        },
+      })
+      .returning();
+
+    return inserted[0];
+  } catch (error) {
+    console.error('Database saveBenchmarkRun failed:', error);
+    throw new Error('Failed to save benchmark run.', { cause: error });
+  }
+}
+
+export async function listBenchmarkRuns(uid?: string, limit = 40) {
+  try {
+    const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 100);
+    if (uid) {
+      return await db
+        .select({
+          id: benchmarkRuns.id,
+          suiteId: benchmarkRuns.suiteId,
+          suiteName: benchmarkRuns.suiteName,
+          standardReference: benchmarkRuns.standardReference,
+          label: benchmarkRuns.label,
+          configFingerprint: benchmarkRuns.configFingerprint,
+          searchModel: benchmarkRuns.searchModel,
+          extractionModel: benchmarkRuns.extractionModel,
+          auditingModel: benchmarkRuns.auditingModel,
+          searchDepth: benchmarkRuns.searchDepth,
+          strictDomains: benchmarkRuns.strictDomains,
+          overallScore: benchmarkRuns.overallScore,
+          stageScoresJson: benchmarkRuns.stageScoresJson,
+          dimensionScoresJson: benchmarkRuns.dimensionScoresJson,
+          casesJson: benchmarkRuns.casesJson,
+          totalDurationMs: benchmarkRuns.totalDurationMs,
+          totalTokens: benchmarkRuns.totalTokens,
+          createdAt: benchmarkRuns.createdAt,
+        })
+        .from(benchmarkRuns)
+        .innerJoin(users, eq(benchmarkRuns.userId, users.id))
+        .where(eq(users.uid, uid))
+        .orderBy(desc(benchmarkRuns.createdAt))
+        .limit(safeLimit);
+    }
+
+    return await db
+      .select({
+        id: benchmarkRuns.id,
+        suiteId: benchmarkRuns.suiteId,
+        suiteName: benchmarkRuns.suiteName,
+        standardReference: benchmarkRuns.standardReference,
+        label: benchmarkRuns.label,
+        configFingerprint: benchmarkRuns.configFingerprint,
+        searchModel: benchmarkRuns.searchModel,
+        extractionModel: benchmarkRuns.extractionModel,
+        auditingModel: benchmarkRuns.auditingModel,
+        searchDepth: benchmarkRuns.searchDepth,
+        strictDomains: benchmarkRuns.strictDomains,
+        overallScore: benchmarkRuns.overallScore,
+        stageScoresJson: benchmarkRuns.stageScoresJson,
+        dimensionScoresJson: benchmarkRuns.dimensionScoresJson,
+        casesJson: benchmarkRuns.casesJson,
+        totalDurationMs: benchmarkRuns.totalDurationMs,
+        totalTokens: benchmarkRuns.totalTokens,
+        createdAt: benchmarkRuns.createdAt,
+      })
+      .from(benchmarkRuns)
+      .orderBy(desc(benchmarkRuns.createdAt))
+      .limit(safeLimit);
+  } catch (error) {
+    console.error('Database listBenchmarkRuns failed:', error);
+    throw new Error('Failed to list benchmark runs.', { cause: error });
+  }
+}
+
+export async function deleteBenchmarkRun(id: string, uid: string) {
+  try {
+    const userRows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    if (!userRows.length) return false;
+    await db
+      .delete(benchmarkRuns)
+      .where(and(eq(benchmarkRuns.id, id), eq(benchmarkRuns.userId, userRows[0].id)));
+    return true;
+  } catch (error) {
+    console.error('Database deleteBenchmarkRun failed:', error);
+    throw new Error('Failed to delete benchmark run.', { cause: error });
   }
 }

@@ -8,6 +8,8 @@ declare global {
 
 export const createPool = () => {
   if (!global._postgresPool) {
+    const sqlHost = process.env.SQL_HOST?.trim();
+    const isUnixSocket = Boolean(sqlHost && sqlHost.startsWith('/'));
     const parsedPort = process.env.SQL_PORT ? Number(process.env.SQL_PORT) : undefined;
     const poolConfig = process.env.DATABASE_URL
       ? {
@@ -16,8 +18,10 @@ export const createPool = () => {
           connectionTimeoutMillis: 15000,
         }
       : {
-          host: process.env.SQL_HOST,
-          ...(parsedPort && Number.isFinite(parsedPort) ? { port: parsedPort } : {}),
+          host: sqlHost,
+          ...(!isUnixSocket && parsedPort && Number.isFinite(parsedPort)
+            ? { port: parsedPort }
+            : {}),
           user: process.env.SQL_USER,
           password: process.env.SQL_PASSWORD,
           database: process.env.SQL_DB_NAME,

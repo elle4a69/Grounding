@@ -12,7 +12,10 @@ import {
 } from './searchEngine.ts';
 import { formatGeminiError } from './gemini.ts';
 import { saveSearchRunForUser } from '../db/repository.ts';
-import { getMachineUserIdentity, type AuthRequest } from '../middleware/auth.ts';
+import {
+  resolveWorkspacePrincipal,
+  type AuthRequest,
+} from '../middleware/auth.ts';
 import type {
   AnalysisModelId,
   RecencyWindow,
@@ -83,7 +86,7 @@ export async function persistRunForRequest(
 ): Promise<boolean> {
   const autoPersistMachine = process.env.AUTO_PERSIST_MACHINE_RUNS !== 'false';
   const principal =
-    req.user || (autoPersistMachine ? getMachineUserIdentity(options?.fallbackLabel) : null);
+    req.user || (autoPersistMachine ? resolveWorkspacePrincipal(req, options?.fallbackLabel) : null);
   if (!principal) return false;
 
   try {
@@ -115,7 +118,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'discover_legal_terms',
     description:
-      'Stage-1 legal discovery preset running 3x grounded fan-out (or single search) + Stages 2A-2D with strictDomains hard filtering and server-side AGLC4 citation resolution. Returns guaranteed legalTerms, searchPhrases, searchCombinations, alternativeTerminology, jurisdictions, legislation, doctrines, leadingAuthorities, factuallyRelevantQueries, commentary, coverageGaps, nextToolCalls, resolvedCitations, and full discoveries.',
+      'Stage-1 legal discovery preset running 3x grounded fan-out (or single search) + Stages 2A-2D with strictDomains hard filtering and server-side AGLC4 citation resolution. Returns guaranteed legalTerms, searchPhrases, searchCombinations, alternativeTerminology, jurisdictions, legislation, statutoryLineage (predecessor Acts/sections), doctrines, defencesAndExceptions, limitationPeriods, excludeTerms, leadingAuthorities (with courtLevel, bindingStatus, verifiedInSources, officialDomainVerified), factuallyRelevantQueries, commentary, coverageGaps, nextToolCalls, resolvedCitations, and full discoveries.',
     inputSchema: {
       type: 'object',
       properties: {

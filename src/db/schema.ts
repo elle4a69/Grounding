@@ -67,11 +67,34 @@ export const deepResearchJobs = pgTable('deep_research_jobs', {
   completedAt: timestamp('completed_at'),
 });
 
+export const benchmarkRuns = pgTable('benchmark_runs', {
+  id: text('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+  suiteId: text('suite_id').notNull(),
+  suiteName: text('suite_name').notNull(),
+  standardReference: text('standard_reference').notNull(),
+  label: text('label').notNull().default(''),
+  configFingerprint: text('config_fingerprint').notNull(),
+  searchModel: text('search_model').notNull(),
+  extractionModel: text('extraction_model').notNull(),
+  auditingModel: text('auditing_model').notNull(),
+  searchDepth: text('search_depth').notNull(),
+  strictDomains: integer('strict_domains').notNull().default(1),
+  overallScore: integer('overall_score').notNull().default(0),
+  stageScoresJson: jsonb('stage_scores_json').notNull(),
+  dimensionScoresJson: jsonb('dimension_scores_json').notNull(),
+  casesJson: jsonb('cases_json').notNull(),
+  totalDurationMs: integer('total_duration_ms').notNull().default(0),
+  totalTokens: integer('total_tokens').notNull().default(0),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   searchRuns: many(searchRuns),
   chatMessages: many(chatMessages),
   playbooks: many(playbooks),
   deepResearchJobs: many(deepResearchJobs),
+  benchmarkRuns: many(benchmarkRuns),
 }));
 
 export const searchRunsRelations = relations(searchRuns, ({ one }) => ({
@@ -98,6 +121,13 @@ export const playbooksRelations = relations(playbooks, ({ one }) => ({
 export const deepResearchJobsRelations = relations(deepResearchJobs, ({ one }) => ({
   user: one(users, {
     fields: [deepResearchJobs.userId],
+    references: [users.id],
+  }),
+}));
+
+export const benchmarkRunsRelations = relations(benchmarkRuns, ({ one }) => ({
+  user: one(users, {
+    fields: [benchmarkRuns.userId],
     references: [users.id],
   }),
 }));

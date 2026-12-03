@@ -2414,10 +2414,40 @@ const LEGAL_DISCOVERY_RESPONSE_SCHEMA: Record<string, unknown> = {
       },
       description: 'Applicable statutes and specific sections identified in grounded sources.',
     },
+    statutoryLineage: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          currentAct: { type: 'string', description: 'Current statute title (e.g. "Competition and Consumer Act 2010 (Cth) sch 2").' },
+          currentSections: { type: 'array', items: { type: 'string' } },
+          predecessorAct: { type: 'string', description: 'Predecessor or uniform state-equivalent Act (e.g. "Trade Practices Act 1974 (Cth)").' },
+          predecessorSections: { type: 'array', items: { type: 'string' } },
+          relationship: { type: 'string', description: 'e.g. "replaced", "re-enacted", "uniform_state_equivalent", "amended".' },
+        },
+        required: ['currentAct', 'currentSections', 'predecessorAct', 'predecessorSections', 'relationship'],
+      },
+      description: 'Predecessor Acts/sections and cross-state uniform statutory equivalents so Stage-2 catches pre-reform authorities.',
+    },
     doctrines: {
       type: 'array',
       items: { type: 'string' },
       description: 'Legal doctrines, equitable principles, tests, and elements.',
+    },
+    defencesAndExceptions: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Statutory defences, safe harbours, exclusions, evidential onus rules, and exceptions.',
+    },
+    limitationPeriods: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Applicable statutory limitation periods and time bars (including statutory section).',
+    },
+    excludeTerms: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Noise terms, unrelated homonym doctrines, or foreign jurisdictions to exclude in Stage-2 queries.',
     },
     leadingAuthorities: {
       type: 'array',
@@ -2429,10 +2459,19 @@ const LEGAL_DISCOVERY_RESPONSE_SCHEMA: Record<string, unknown> = {
             type: 'string',
             description: 'Neutral or reported AGLC4 citation (e.g. "[1995] HCA 68" or "(1995) 183 CLR 563").',
           },
+          courtLevel: {
+            type: 'string',
+            description: 'Court level abbreviation (e.g. "HCA", "FCAFC", "FCA", "NSWCA", "VSCA", "State Supreme").',
+          },
+          bindingStatus: {
+            type: 'string',
+            enum: ['binding', 'persuasive', 'unknown'],
+            description: 'Whether this authority is binding or persuasive in the target jurisdiction.',
+          },
         },
-        required: ['caseName', 'neutralCitation'],
+        required: ['caseName', 'neutralCitation', 'courtLevel', 'bindingStatus'],
       },
-      description: 'Leading judicial authorities grounded in the retrieved sources.',
+      description: 'Leading judicial authorities grounded in the retrieved sources. Never include fabricated or unverified cases.',
     },
     factuallyRelevantQueries: {
       type: 'array',
@@ -2447,7 +2486,7 @@ const LEGAL_DISCOVERY_RESPONSE_SCHEMA: Record<string, unknown> = {
     coverageGaps: {
       type: 'array',
       items: { type: 'string' },
-      description: 'Missing primary authorities, unresolved jurisdictional questions, or verification gaps.',
+      description: 'Missing primary authorities, non-existent/unverifiable citations, or unresolved jurisdictional questions.',
     },
   },
   required: [
@@ -2457,7 +2496,11 @@ const LEGAL_DISCOVERY_RESPONSE_SCHEMA: Record<string, unknown> = {
     'alternativeTerminology',
     'jurisdictions',
     'legislation',
+    'statutoryLineage',
     'doctrines',
+    'defencesAndExceptions',
+    'limitationPeriods',
+    'excludeTerms',
     'leadingAuthorities',
     'factuallyRelevantQueries',
     'commentary',
@@ -2481,6 +2524,36 @@ function normalizeStringArray(value: unknown): string[] {
   return out;
 }
 
+function inferCourtLevel(citation: string, fallback?: string): string {
+  const cleanFallback = (fallback || '').trim();
+  const c = citation.toUpperCase();
+  if (/\bHCA\b|\bCLR\b/.test(c)) return 'HCA';
+  if (/\bFCAFC\b/.test(c)) return 'FCAFC';
+  if (/\bFCA\b|\bFCR\b/.test(c)) return 'FCA';
+  if (/\bNSWCA\b/.test(c)) return 'NSWCA';
+  if (/\bNSWSC\b/.test(c)) return 'NSWSC';
+  if (/\bVSCA\b/.test(c)) return 'VSCA';
+  if (/\bVSC\b/.test(c)) return 'VSC';
+  if (/\bQCA\b/.test(c)) return 'QCA';
+  if (/\bWASCA\b/.test(c)) return 'WASCA';
+  return cleanFallback || 'Unknown';
+}
+
+function inferBindingStatus(
+  courtLevel: string,
+  rawStatus?: string
+): 'binding' | 'persuasive' | 'unknown' {
+  if (courtLevel === 'HCA') return 'binding';
+  if (rawStatus === 'binding' || rawStatus === 'persuasive' || rawStatus === 'unknown') {
+    return rawStatus;
+  }
+  if (courtLevel === 'FCAFC' || courtLevel === 'NSWCA' || courtLevel === 'VSCA' || courtLevel === 'QCA') {
+    return 'binding';
+  }
+  if (courtLevel && courtLevel !== 'Unknown') return 'persuasive';
+  return 'unknown';
+}
+
 function normalizeLegalDiscoveryPayload(
   structuredOutput: unknown,
   run: SearchRunRecord,
@@ -2492,7 +2565,6 @@ function normalizeLegalDiscoveryPayload(
       : {};
 
   const legalTerms = normalizeStringArray(raw.legalTerms);
-  // Enrich with Stage-2C terminology terms if Stage-2A returned few or none
   for (const t of run.discoveries?.terminology || []) {
     if (t.term && !legalTerms.some((x) => x.toLowerCase() === t.term.toLowerCase())) {
       legalTerms.push(t.term);
@@ -2522,7 +2594,47 @@ function normalizeLegalDiscoveryPayload(
         .filter((v): v is { act: string; sections: string[] } => v !== null)
     : [];
 
+  const statutoryLineage: LegalDiscoveryPayload['statutoryLineage'] = Array.isArray(
+    raw.statutoryLineage
+  )
+    ? raw.statutoryLineage
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const rec = item as Record<string, unknown>;
+          const currentAct = String(rec.currentAct ?? '').trim();
+          const predecessorAct = String(rec.predecessorAct ?? '').trim();
+          if (!currentAct && !predecessorAct) return null;
+          return {
+            currentAct: currentAct || predecessorAct,
+            currentSections: normalizeStringArray(rec.currentSections),
+            predecessorAct: predecessorAct || currentAct,
+            predecessorSections: normalizeStringArray(rec.predecessorSections),
+            relationship: String(rec.relationship ?? 'replaced').trim() || 'replaced',
+          };
+        })
+        .filter(
+          (
+            v
+          ): v is {
+            currentAct: string;
+            currentSections: string[];
+            predecessorAct: string;
+            predecessorSections: string[];
+            relationship: string;
+          } => v !== null
+        )
+    : [];
+
   const doctrines = normalizeStringArray(raw.doctrines);
+  const defencesAndExceptions = normalizeStringArray(raw.defencesAndExceptions);
+  const limitationPeriods = normalizeStringArray(raw.limitationPeriods);
+  const excludeTerms = normalizeStringArray(raw.excludeTerms);
+
+  const resolvedList = run.resolvedCitations || [];
+  const sourceBlob = (run.sources || [])
+    .map((s) => `${s.title} ${s.uri} ${s.domain}`)
+    .join('\n')
+    .toLowerCase();
 
   const leadingAuthorities: LegalDiscoveryPayload['leadingAuthorities'] = Array.isArray(
     raw.leadingAuthorities
@@ -2534,12 +2646,42 @@ function normalizeLegalDiscoveryPayload(
           const caseName = String(rec.caseName ?? '').trim();
           const neutralCitation = String(rec.neutralCitation ?? '').trim();
           if (!caseName && !neutralCitation) return null;
+
+          const normCite = neutralCitation.toLowerCase();
+          const shortCaseToken = caseName.split(/\bv\.?\b/i)[0]?.trim().toLowerCase() || '';
+
+          const matchedResolved = resolvedList.find(
+            (rc) =>
+              rc.resolved &&
+              ((normCite && rc.normalized.toLowerCase().includes(normCite)) ||
+                (normCite && normCite.includes(rc.normalized.toLowerCase())) ||
+                (shortCaseToken.length >= 4 &&
+                  (rc.precedingCaseHint || '').toLowerCase().includes(shortCaseToken)))
+          );
+
+          const matchedInSourceTitles =
+            (normCite.length >= 6 && sourceBlob.includes(normCite)) ||
+            (shortCaseToken.length >= 5 && sourceBlob.includes(shortCaseToken));
+
+          const verifiedInSources = Boolean(matchedResolved || matchedInSourceTitles);
+          const officialDomainVerified = Boolean(
+            matchedResolved &&
+              (matchedResolved.isGovAu || matchedResolved.isJadeIo || matchedResolved.isOfficialDomain)
+          );
+
+          const courtLevel = inferCourtLevel(neutralCitation, String(rec.courtLevel ?? ''));
+          const bindingStatus = inferBindingStatus(courtLevel, String(rec.bindingStatus ?? ''));
+
           return {
             caseName: caseName || neutralCitation,
             neutralCitation,
+            courtLevel,
+            bindingStatus,
+            verifiedInSources,
+            officialDomainVerified,
           };
         })
-        .filter((v): v is { caseName: string; neutralCitation: string } => v !== null)
+        .filter((v): v is LegalDiscoveryPayload['leadingAuthorities'][number] => v !== null)
     : [];
 
   const factuallyRelevantQueries = normalizeStringArray(raw.factuallyRelevantQueries);
@@ -2561,7 +2703,11 @@ function normalizeLegalDiscoveryPayload(
     alternativeTerminology,
     jurisdictions,
     legislation,
+    statutoryLineage,
     doctrines,
+    defencesAndExceptions,
+    limitationPeriods,
+    excludeTerms,
     leadingAuthorities,
     factuallyRelevantQueries,
     commentary,
@@ -2599,7 +2745,11 @@ export async function executeLegalDiscovery(params: LegalDiscoveryParams): Promi
     `Research Question: ${question}`,
     `Target Jurisdiction: ${jurisdiction}`,
     ...(factSummary ? [`Fact Summary / Context:\n${factSummary}`] : []),
-    `Identify authoritative primary legislation (exact Act titles and sections), leading judicial authorities (case names with AGLC4 neutral or reported citations), core legal doctrines, exact search phrases, Boolean search combinations, alternative/historical terminology, factually relevant search queries, authoritative commentary, and any coverage gaps.`,
+    `Identify:
+1. Authoritative primary legislation (exact AGLC4 Act titles and sections) AND statutory lineage (predecessor Acts/sections such as Trade Practices Act 1974 equivalents, or uniform state/territory equivalents).
+2. Leading judicial authorities (case names, AGLC4 neutral or reported citations, courtLevel, and bindingStatus). IMPORTANT: If a queried case or statute cannot be verified in retrieved sources or does not exist, DO NOT include it in leadingAuthorities—explicitly flag it in coverageGaps and commentary.
+3. Core legal doctrines, statutory defences and exceptions (including evidential onus reversals or safe harbours), and applicable limitation periods.
+4. Exact search phrases, Boolean search combinations, alternative/historical terminology, factually relevant search queries, disambiguation excludeTerms (noise or unrelated homonym doctrines to filter out), authoritative commentary, and coverage gaps.`,
   ];
 
   const allowedDomains = Array.isArray(params.allowedDomains)
@@ -2612,14 +2762,22 @@ export async function executeLegalDiscovery(params: LegalDiscoveryParams): Promi
   const config = mergeSearchRunConfig({
     toolName: 'discover_legal_terms',
     toolDescription:
-      'Stage-1 legal discovery preset running grounded fan-out search + Stages 2A-2D to extract legal terms, search phrases, legislation, doctrines, leading authorities, coverage gaps, and follow-up tool calls.',
+      'Stage-1 legal discovery preset running grounded fan-out search + Stages 2A-2D to extract legal terms, statutory lineage, defences, limitation periods, exclude terms, leading authorities, coverage gaps, and follow-up tool calls.',
     prompt: promptSections.join('\n\n'),
     variables: {},
     systemInstruction:
-      'You are an Australian and common-law legal research specialist conducting Stage-1 legal discovery. Ground every statute, section, neutral citation, doctrine, and search term strictly in retrieved authoritative sources. Prefer official government legislation portals (.gov.au), court websites (hcourt.gov.au, fedcourt.gov.au, supremecourt), and Jade (jade.io). Use exact AGLC4 citation formatting and never fabricate case citations or section numbers.',
+      'You are an Australian and common-law legal research specialist conducting Stage-1 legal discovery. Ground every statute, section, neutral citation, statutory predecessor, defence, limitation period, doctrine, and search term strictly in retrieved authoritative sources. Prefer official government legislation portals (.gov.au), court websites (hcourt.gov.au, fedcourt.gov.au, supremecourt), and Jade (jade.io). Use exact AGLC4 citation formatting and NEVER fabricate or validate non-existent cases or Acts—if a queried citation or statute does not exist, clearly state so in commentary and coverageGaps.',
     model: params.model || 'gemini-3.1-flash-lite',
-    extractionModel: params.extractionModel || params.model && params.model !== 'deep-research-preview-04-2026' ? (params.extractionModel || (params.model as AnalysisModelId)) : 'gemini-3.1-flash-lite',
-    auditingModel: params.auditingModel || (params.model && params.model !== 'deep-research-preview-04-2026' ? (params.model as AnalysisModelId) : 'gemini-3.1-flash-lite'),
+    extractionModel:
+      params.extractionModel ||
+      (params.model && params.model !== 'deep-research-preview-04-2026'
+        ? (params.model as AnalysisModelId)
+        : 'gemini-3.1-flash-lite'),
+    auditingModel:
+      params.auditingModel ||
+      (params.model && params.model !== 'deep-research-preview-04-2026'
+        ? (params.model as AnalysisModelId)
+        : 'gemini-3.1-flash-lite'),
     stages: {
       structuredExtraction: true,
       epistemicAudit: true,
@@ -2638,8 +2796,9 @@ export async function executeLegalDiscovery(params: LegalDiscoveryParams): Promi
     strictDomains: params.strictDomains ?? true,
     strictCitations: true,
     rubricCriteria: [
-      'Every statutory Act title and section number must be grounded in retrieved sources.',
-      'Every leading authority must include its case name and neutral or reported AGLC4 citation when available.',
+      'Every statutory Act title, predecessor Act, and section number must be grounded in retrieved sources.',
+      'Every leading authority must include its case name, neutral/reported AGLC4 citation, court level, and binding status—never fabricate or validate non-existent cases.',
+      'Capture statutory defences, limitation periods, and disambiguation exclude terms.',
       'Do not rely on blocked or low-authority crowd-sourced websites.',
     ],
     responseSchema: LEGAL_DISCOVERY_RESPONSE_SCHEMA,

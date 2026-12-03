@@ -737,7 +737,23 @@ export function buildOpenApiSpecObject(
                           },
                         },
                       },
+                      statutoryLineage: {
+                        type: 'array',
+                        items: {
+                          type: 'object',
+                          properties: {
+                            currentAct: { type: 'string' },
+                            currentSections: { type: 'array', items: { type: 'string' } },
+                            predecessorAct: { type: 'string' },
+                            predecessorSections: { type: 'array', items: { type: 'string' } },
+                            relationship: { type: 'string' },
+                          },
+                        },
+                      },
                       doctrines: { type: 'array', items: { type: 'string' } },
+                      defencesAndExceptions: { type: 'array', items: { type: 'string' } },
+                      limitationPeriods: { type: 'array', items: { type: 'string' } },
+                      excludeTerms: { type: 'array', items: { type: 'string' } },
                       leadingAuthorities: {
                         type: 'array',
                         items: {
@@ -745,6 +761,10 @@ export function buildOpenApiSpecObject(
                           properties: {
                             caseName: { type: 'string' },
                             neutralCitation: { type: 'string' },
+                            courtLevel: { type: 'string' },
+                            bindingStatus: { type: 'string', enum: ['binding', 'persuasive', 'unknown'] },
+                            verifiedInSources: { type: 'boolean' },
+                            officialDomainVerified: { type: 'boolean' },
                           },
                         },
                       },
@@ -757,6 +777,77 @@ export function buildOpenApiSpecObject(
                       groundingIntegrity: buildGroundingIntegritySchema(),
                       stageMetrics: { type: 'array', items: buildStageMetricSchema() },
                       llmEnvelope: compactEnvelopeSchema,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/api/benchmarks/suites': {
+        get: {
+          operationId: 'list_standards_benchmark_suites',
+          summary: 'List stock Standards Benchmark suites and test cases',
+          description:
+            'Returns curated RAGAS/FACTS, LegalBench/RegLab citation-trap, and strict-domain compliance test packs with full transparent rubrics.',
+          responses: {
+            '200': {
+              description: 'List of available stock benchmark suites.',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      suites: { type: 'array', items: { type: 'object' } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      '/api/benchmarks/run': {
+        post: {
+          operationId: 'run_standards_benchmark_suite',
+          summary: 'Run a repeatable Standards Benchmark suite with per-stage and per-dimension scoring',
+          description:
+            'Executes a stock standards benchmark suite, scores every pipeline stage (1, 2A, 2B, 2C, 2D) and standard dimension (RAGAS faithfulness, AGLC4 citation accuracy, domain compliance, schema completeness, trap resistance, efficiency), persists results to Postgres, and returns full step-by-step traces.',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['suiteId'],
+                  properties: {
+                    suiteId: {
+                      type: 'string',
+                      enum: ['auslaw_legal_discovery', 'ragas_grounding_core', 'strict_domain_compliance'],
+                    },
+                    caseIds: { type: 'array', items: { type: 'string' } },
+                    label: { type: 'string' },
+                    model: { type: 'string', enum: SEARCH_MODEL_ENUM },
+                    extractionModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM },
+                    auditingModel: { type: 'string', enum: ANALYSIS_MODEL_ENUM },
+                    searchDepth: { type: 'string', enum: ['single', 'fanout'], default: 'single' },
+                    strictDomains: { type: 'boolean', default: true },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'Scored benchmark run with per-stage scores, dimension scores, and per-step traces.',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      benchmark: { type: 'object' },
+                      persisted: { type: 'boolean' },
                     },
                   },
                 },

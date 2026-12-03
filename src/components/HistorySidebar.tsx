@@ -247,14 +247,19 @@ export function HistorySidebar({
               </button>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={signInWithGoogle}
-              className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded transition-colors whitespace-nowrap"
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              Sign in with Google to save history
-            </button>
+            <div className="space-y-1.5">
+              <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">
+                History auto-saved to database
+              </p>
+              <button
+                type="button"
+                onClick={signInWithGoogle}
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded transition-colors whitespace-nowrap"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                Sign in with Google (optional)
+              </button>
+            </div>
           )}
         </div>
       </div>

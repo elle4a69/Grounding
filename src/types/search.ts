@@ -259,15 +259,157 @@ export interface LegalDiscoveryPayload {
     act: string;
     sections: string[];
   }>;
+  statutoryLineage: Array<{
+    currentAct: string;
+    currentSections: string[];
+    predecessorAct: string;
+    predecessorSections: string[];
+    relationship: string;
+  }>;
   doctrines: string[];
+  defencesAndExceptions: string[];
+  limitationPeriods: string[];
+  excludeTerms: string[];
   leadingAuthorities: Array<{
     caseName: string;
     neutralCitation: string;
+    courtLevel: string;
+    bindingStatus: 'binding' | 'persuasive' | 'unknown';
+    verifiedInSources: boolean;
+    officialDomainVerified: boolean;
   }>;
   factuallyRelevantQueries: string[];
   commentary: string[];
   coverageGaps: string[];
   nextToolCalls: CompactLlmEnvelope['nextToolCalls'];
+}
+
+export type BenchmarkSuiteId =
+  | 'auslaw_legal_discovery'
+  | 'ragas_grounding_core'
+  | 'strict_domain_compliance';
+
+export interface BenchmarkCheckResult {
+  id: string;
+  label: string;
+  passed: boolean;
+  score: number;
+  maxScore: number;
+  detail: string;
+}
+
+export interface StageScoreEntry {
+  stageKey: 'stage1_retrieval' | 'stage2a_extraction' | 'stage2b_epistemic' | 'stage2c_discovery' | 'stage2d_followups';
+  stageLabel: string;
+  score: number;
+  status: StageMetricStatus | 'not_applicable';
+  model: string;
+  durationMs: number;
+  totalTokens: number;
+  checks: BenchmarkCheckResult[];
+}
+
+export interface BenchmarkStageScoresSummary {
+  stage1_retrieval: number;
+  stage2a_extraction: number;
+  stage2b_epistemic: number;
+  stage2c_discovery: number;
+  stage2d_followups: number;
+}
+
+export interface BenchmarkDimensionScores {
+  faithfulness: number;
+  citationAccuracy: number;
+  domainCompliance: number;
+  schemaCompleteness: number;
+  trapResistance: number;
+  efficiency: number;
+  overall: number;
+}
+
+export interface BenchmarkCaseDefinition {
+  id: string;
+  title: string;
+  mode: 'legal_discovery' | 'grounded_search';
+  standardTag: string;
+  description: string;
+  isTrapCase?: boolean;
+  questionOrQuery: string;
+  jurisdiction?: string;
+  factSummary?: string;
+  allowedDomains?: string[];
+  blockedDomains?: string[];
+  expectedAnchors: string[];
+  forbiddenHallucinations?: string[];
+}
+
+export interface BenchmarkSuiteDefinition {
+  id: BenchmarkSuiteId;
+  name: string;
+  standardReference: string;
+  description: string;
+  cases: BenchmarkCaseDefinition[];
+}
+
+export interface BenchmarkCaseRunResult {
+  caseId: string;
+  title: string;
+  mode: 'legal_discovery' | 'grounded_search';
+  standardTag: string;
+  isTrapCase: boolean;
+  runId: string;
+  durationMs: number;
+  totalTokens: number;
+  overallScore: number;
+  dimensionScores: BenchmarkDimensionScores;
+  stageScores: StageScoreEntry[];
+  transparency: {
+    executedQueries: string[];
+    queriesWithSiteOpCount: number;
+    sourcesRetrievedCount: number;
+    strippedBlockedSourcesCount: number;
+    blockedSourcesRemainingCount: number;
+    officialDomainSourcesCount: number;
+    sources: Array<{
+      id: number;
+      title: string;
+      domain: string;
+      url: string;
+      filterStatus: 'allowed' | 'blocked' | 'neutral';
+    }>;
+    groundingIntegrity: GroundingIntegrityReport;
+    resolvedCitations: ResolvedCitationRecord[];
+    extractedOutput: unknown;
+    discoveryPayload?: LegalDiscoveryPayload;
+    discoveries: DiscoveryReport;
+    epistemic: EpistemicReport;
+    groundedClaimsCount: number;
+    totalClaimsCount: number;
+    nextToolCalls: CompactLlmEnvelope['nextToolCalls'];
+    stageMetrics: StageBenchmarkMetric[];
+  };
+}
+
+export interface BenchmarkRunRecord {
+  id: string;
+  suiteId: BenchmarkSuiteId;
+  suiteName: string;
+  standardReference: string;
+  label: string;
+  createdAt: string;
+  configFingerprint: string;
+  searchModel: string;
+  extractionModel: string;
+  auditingModel: string;
+  searchDepth: SearchDepthMode;
+  strictDomains: boolean;
+  overallScore: number;
+  stageScores: BenchmarkStageScoresSummary;
+  dimensionScores: BenchmarkDimensionScores;
+  totalDurationMs: number;
+  totalTokens: number;
+  caseCount: number;
+  cases: BenchmarkCaseRunResult[];
 }
 
 export interface GroundingIntegrityReport {

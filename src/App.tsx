@@ -9,6 +9,7 @@ import { ChatView } from './components/ChatView.tsx';
 import { VoiceLiveView } from './components/VoiceLiveView.tsx';
 import { PlaybooksView } from './components/PlaybooksView.tsx';
 import { LlmDocsView } from './components/LlmDocsView.tsx';
+import { StandardsSuiteView } from './components/StandardsSuiteView.tsx';
 import {
   createDefaultConfig,
   createStarterPlaybooks,
@@ -23,7 +24,15 @@ import type {
   SearchRunRecord,
 } from './types/search.ts';
 
-type AppView = 'console' | 'playbooks' | 'tool-spec' | 'compare' | 'chat' | 'voice' | 'docs';
+type AppView =
+  | 'console'
+  | 'playbooks'
+  | 'tool-spec'
+  | 'compare'
+  | 'standards'
+  | 'chat'
+  | 'voice'
+  | 'docs';
 
 const LOCAL_RUNS_KEY = 'grounding_lab_runs_v1';
 const LOCAL_PLAYBOOKS_KEY = 'grounding_lab_playbooks_v1';
@@ -172,11 +181,10 @@ export default function App() {
     }
   }, [playbooks]);
 
-  // Load persisted runs & playbooks from PostgreSQL when signed in
+  // Load persisted runs & playbooks from PostgreSQL automatically (scoped to user if signed in, or default workspace)
   useEffect(() => {
     let cancelled = false;
     async function loadServerWorkspace() {
-      if (!user) return;
       try {
         const headers = await getAuthHeaders();
         const [runsResp, pbResp] = await Promise.all([
@@ -261,16 +269,14 @@ export default function App() {
       }
       return next;
     });
-    if (user) {
-      try {
-        const headers = await getAuthHeaders();
-        await fetch(`/api/runs/${encodeURIComponent(runId)}`, {
-          method: 'DELETE',
-          headers,
-        });
-      } catch {
-        // ignore
-      }
+    try {
+      const headers = await getAuthHeaders();
+      await fetch(`/api/runs/${encodeURIComponent(runId)}`, {
+        method: 'DELETE',
+        headers,
+      });
+    } catch {
+      // ignore
     }
   };
 
@@ -296,15 +302,13 @@ export default function App() {
       setActiveRunId(importedRuns[0].id);
       setDraftConfig(importedRuns[0].config);
     }
-    if (user) {
-      const headers = await getAuthHeaders();
-      for (const r of importedRuns.slice(0, 10)) {
-        fetch('/api/runs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify({ run: r }),
-        }).catch(() => {});
-      }
+    const headers = await getAuthHeaders();
+    for (const r of importedRuns.slice(0, 10)) {
+      fetch('/api/runs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ run: r }),
+      }).catch(() => {});
     }
   };
 
@@ -554,7 +558,7 @@ export default function App() {
         })
       );
 
-      if (user && updatedRunSnapshot) {
+      if (updatedRunSnapshot) {
         const headers = await getAuthHeaders();
         fetch('/api/runs', {
           method: 'POST',
@@ -580,32 +584,28 @@ export default function App() {
 
   const handleSavePlaybook = async (pb: SearchPlaybook) => {
     setPlaybooks((prev) => [pb, ...prev.filter((item) => item.id !== pb.id)]);
-    if (user) {
-      try {
-        const headers = await getAuthHeaders();
-        await fetch('/api/playbooks', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify({ playbook: pb }),
-        });
-      } catch {
-        // non-fatal
-      }
+    try {
+      const headers = await getAuthHeaders();
+      await fetch('/api/playbooks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ playbook: pb }),
+      });
+    } catch {
+      // non-fatal
     }
   };
 
   const handleDeletePlaybook = async (id: string) => {
     setPlaybooks((prev) => prev.filter((item) => item.id !== id));
-    if (user) {
-      try {
-        const headers = await getAuthHeaders();
-        await fetch(`/api/playbooks/${encodeURIComponent(id)}`, {
-          method: 'DELETE',
-          headers,
-        });
-      } catch {
-        // non-fatal
-      }
+    try {
+      const headers = await getAuthHeaders();
+      await fetch(`/api/playbooks/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers,
+      });
+    } catch {
+      // non-fatal
     }
   };
 
@@ -643,6 +643,7 @@ export default function App() {
     { id: 'playbooks', label: 'Playbooks' },
     { id: 'tool-spec', label: 'Tool Spec' },
     { id: 'compare', label: 'Compare' },
+    { id: 'standards', label: 'Standards' },
     { id: 'chat', label: 'Chat' },
     { id: 'voice', label: 'Voice' },
     { id: 'docs', label: 'Docs' },
@@ -768,6 +769,13 @@ export default function App() {
               onChangeCompareB={setCompareBId}
               onRunRepeatability={handleRunRepeatability}
               isBenchmarking={isBenchmarking}
+            />
+          )}
+
+          {activeView === 'standards' && (
+            <StandardsSuiteView
+              activeConsoleConfig={draftConfig}
+              getAuthHeaders={getAuthHeaders}
             />
           )}
 

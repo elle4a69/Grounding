@@ -31,6 +31,23 @@ export function isMachineApiKeyConfigured(): boolean {
   return Boolean((process.env.GROUNDING_LAB_API_KEY || '').trim());
 }
 
+export function isHistoryAuthRequired(): boolean {
+  return (process.env.REQUIRE_AUTH_FOR_HISTORY || '').trim().toLowerCase() === 'true';
+}
+
+export function resolveWorkspacePrincipal(
+  req: AuthRequest,
+  fallbackLabel = 'workspace:default'
+): AuthenticatedPrincipal | null {
+  if (req.user) {
+    return req.user;
+  }
+  if (isHistoryAuthRequired()) {
+    return null;
+  }
+  return getMachineUserIdentity(fallbackLabel);
+}
+
 function constantTimeEquals(provided: string, expected: string): boolean {
   const a = crypto.createHash('sha256').update(provided, 'utf8').digest();
   const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
